@@ -4,7 +4,7 @@ from functools import lru_cache, partial
 from math import log, pi, sqrt
 
 import torch
-from torch import arange, cat, stack, where, Tensor
+from torch import arange, cat, stack, tensor, where, Tensor
 from torch.autograd import grad
 from torch.nn import Module, ModuleList, Linear, Embedding, Parameter, GELU
 import torch.nn.functional as F
@@ -28,7 +28,7 @@ import torch_geometric
 import einx
 from einops import rearrange, repeat, reduce, einsum, pack, unpack
 
-from torch_einops_utils import device_dtype, exclusive_cumprod
+from torch_einops_utils import device_dtype, exclusive_cumprod, pack_with_inverse
 from torch_einops_utils.shape import shape, size
 
 from x_mlps_pytorch import MLP
@@ -85,6 +85,29 @@ def resolve_cutoffs(
     cutoffs = tuple(float(c) for c in cutoffs)
     assert not exists(depth) or len(cutoffs) == depth, f'expected {depth} cutoffs, got {len(cutoffs)}'
     return cutoffs
+
+def is_atomic_num(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+def resolve_moe_atomic_nums(
+    atomic_nums: int | tuple[int | tuple[int, ...], ...] | None
+) -> tuple[tuple[int, ...], ...]:
+    if not exists(atomic_nums):
+        return ()
+
+    if isinstance(atomic_nums, int):
+        atomic_nums = (atomic_nums,)
+
+    groups = tuple(
+        (item,) if isinstance(item, int) else tuple(item)
+        for item in atomic_nums
+    )
+
+    flat = [z for group in groups for z in group]
+    assert all(len(g) > 0 for g in groups), 'moe expert group cannot be empty'
+    assert all(is_atomic_num(z) for z in flat), 'atomic numbers must be non-negative ints'
+    assert len(flat) == len(set(flat)), 'duplicate atomic numbers across moe experts'
+    return groups
 
 def eval_poly(x: Tensor, coeffs: tuple[float, ...]):
     powers = exclusive_cumprod(repeat(x, '... -> ... p', p = len(coeffs)))
@@ -522,36 +545,50 @@ class FourierRadialBasis(Module):
         angles = einx.multiply('..., f -> ... f', distances * (pi / self.cutoff), self.freqs)
         return einx.multiply('... f, ... -> ... f', angles.sin(), envelope)
 
-class TwoExpertMLP(Module):
+class MoEMLP(Module):
     def __init__(
         self,
         *dims,
+        num_experts = 1,
         activation = None
     ):
         super().__init__()
+        assert num_experts >= 1, 'num_experts must be at least 1'
+
         activation = default(activation, GELU())
-        self.dim_out = dims[-1]
-        self.heavy_expert = MLP(*dims, activation = activation)
-        self.hydrogen_expert = MLP(*dims, activation = activation)
+        self.num_experts = num_experts
+        self.experts = ModuleList([MLP(*dims, activation = activation) for _ in range(num_experts)])
 
     def forward(
         self,
         x: Tensor,
-        is_hydrogen: Tensor | None = None
+        expert_ids: Tensor | None = None
     ):
-        if not exists(is_hydrogen) or not is_hydrogen.any():
-            return self.heavy_expert(x)
+        if self.num_experts == 1 or not exists(expert_ids):
+            return self.experts[0](x)
 
-        if is_hydrogen.all():
-            return self.hydrogen_expert(x)
+        assert x.shape[:-1] == expert_ids.shape
+        x_flat, inverse_pack = pack_with_inverse(x, '* d')
 
-        h_idx, = is_hydrogen.nonzero(as_tuple = True)
-        heavy_idx, = (~is_hydrogen).nonzero(as_tuple = True)
+        if x_flat.shape[0] == 0:
+            return self.experts[0](x)
 
-        out = x.new_zeros((*x.shape[:-1], self.dim_out))
-        out = out.index_copy(0, h_idx, self.hydrogen_expert(x[h_idx]))
-        out = out.index_copy(0, heavy_idx, self.heavy_expert(x[heavy_idx]))
-        return out
+        expert_ids_flat = expert_ids.reshape(-1).long()
+        counts = torch.bincount(expert_ids_flat, minlength = self.num_experts).tolist()
+        assert len(counts) == self.num_experts, f'expert_ids must be in [0, {self.num_experts - 1}]'
+
+        active = [i for i, count in enumerate(counts) if count > 0]
+
+        if len(active) == 1:
+            return self.experts[active[0]](x)
+
+        order = expert_ids_flat.argsort(stable = True)
+        chunks = x_flat[order].split(counts, dim = 0)
+        out_sorted = cat([expert(chunk) for expert, chunk, count in zip(self.experts, chunks, counts) if count > 0], dim = 0)
+
+        inv_order = torch.empty_like(order)
+        inv_order[order] = arange(order.numel(), device = order.device)
+        return inverse_pack(out_sorted[inv_order])
 
 class EGNNLayer(Module):
     def __init__(
@@ -566,13 +603,15 @@ class EGNNLayer(Module):
         edge_taper_exponent = 2,
         message_scale = 1e-2,
         vector_coeff_bound = 0.5,
-        use_moe = True
+        num_experts = 1
     ):
         super().__init__()
+        assert num_experts >= 1, 'num_experts must be at least 1'
+
         self.cutoff = cutoff
         self.message_scale = message_scale
         self.vector_coeff_bound = vector_coeff_bound
-        self.use_moe = use_moe
+        self.num_experts = num_experts
 
         self.radial_basis = FourierRadialBasis(
             num_radial_basis,
@@ -591,8 +630,11 @@ class EGNNLayer(Module):
         self.to_center_node = Linear(dim_node, dim_interaction, bias = False)
         self.to_neighbor_node = Linear(dim_node, dim_interaction)
 
-        mlp_cls = TwoExpertMLP if use_moe else MLP
-        self.message_mlp = mlp_cls(dim_interaction, *mlp_rest_dims, dim_node, activation = GELU())
+        self.message_mlp = (
+            MLP(dim_interaction, *mlp_rest_dims, dim_node, activation = GELU())
+            if num_experts == 1 else
+            MoEMLP(dim_interaction, *mlp_rest_dims, dim_node, num_experts = num_experts, activation = GELU())
+        )
 
     def forward(
         self,
@@ -603,7 +645,7 @@ class EGNNLayer(Module):
         edge_index: Tensor,
         edge_disp: Tensor,
         edge_dist: Tensor,
-        is_hydrogen: Tensor | None = None
+        expert_ids: Tensor | None = None
     ):
         if edge_index.numel() == 0:
             return scalar_feats, vector_feats, virtual_charges
@@ -630,7 +672,7 @@ class EGNNLayer(Module):
         nuclear_virtual_basis = rearrange(self.radial_basis(nuclear_virtual_dist), 'e c f -> e (c f)')
         rel_virtual_virtual_dist = rearrange(rel_virtual_virtual_dist, 'e c1 c2 -> e (c1 c2)')
 
-        # interaction space and H/heavy-atom MoE message mlp (eq. S4)
+        # interaction space and species-routed MoE message mlp (eq. S4)
 
         node_feats, node_packed_shape = pack([scalar_feats, core_charges, virtual_charges], 'n *')
 
@@ -645,9 +687,9 @@ class EGNNLayer(Module):
             + neighbor_proj[src]
         )
 
-        if self.use_moe:
-            edge_is_hydrogen = is_hydrogen[dst] if exists(is_hydrogen) else None
-            messages = self.message_mlp(interaction, edge_is_hydrogen)
+        if self.num_experts > 1:
+            edge_expert_ids = expert_ids[dst] if exists(expert_ids) else None
+            messages = self.message_mlp(interaction, edge_expert_ids)
         else:
             messages = self.message_mlp(interaction)
 
@@ -685,17 +727,27 @@ class EGNNTrunk(Module):
         edge_taper_exponent = 2,
         message_scale = 1e-2,
         vector_coeff_bound = 0.5,
-        use_moe = True,
-        hydrogen_species_id: int | None = HYDROGEN_ATOMIC_NUM,
+        moe_atomic_nums: int | tuple[int | tuple[int, ...], ...] | None = (HYDROGEN_ATOMIC_NUM,),
         use_pyg: bool | None = None
     ):
         super().__init__()
         cutoffs = resolve_cutoffs(cutoffs, depth = depth)
+        moe_groups = resolve_moe_atomic_nums(moe_atomic_nums)
 
         self.depth = len(cutoffs)
         self.cutoffs = cutoffs
-        self.hydrogen_species_id = hydrogen_species_id
+        self.moe_atomic_nums = moe_groups
+        self.num_experts = len(moe_groups) + 1
         self.use_pyg = use_pyg
+
+        pairs = sorted(
+            (z, expert_id)
+            for expert_id, group in enumerate(moe_groups, start = 1)
+            for z in group
+        )
+        keys, values = zip(*pairs) if pairs else ((), ())
+        self.register_buffer('moe_keys', tensor(keys, dtype = torch.long), persistent = False)
+        self.register_buffer('moe_values', tensor(values, dtype = torch.long), persistent = False)
 
         self.layers = ModuleList([
             EGNNLayer(
@@ -708,10 +760,18 @@ class EGNNTrunk(Module):
                 edge_taper_exponent = edge_taper_exponent,
                 message_scale = message_scale,
                 vector_coeff_bound = vector_coeff_bound,
-                use_moe = use_moe
+                num_experts = self.num_experts
             )
             for cutoff in cutoffs
         ])
+
+    def route_species(self, species: Tensor | None):
+        if self.num_experts == 1 or not exists(species):
+            return None
+
+        species_flat = rearrange(species, 'b n -> (b n)').to(self.moe_keys.dtype)
+        idx = torch.searchsorted(self.moe_keys, species_flat).clamp(max = self.moe_keys.numel() - 1)
+        return where(self.moe_keys[idx] == species_flat, self.moe_values[idx], 0)
 
     def forward(
         self,
@@ -732,11 +792,7 @@ class EGNNTrunk(Module):
             for t in (coords, scalar_feats, vector_feats, core_charges, virtual_charges)
         )
 
-        is_hydrogen = (
-            rearrange(species == self.hydrogen_species_id, 'b n -> (b n)')
-            if exists(species) and exists(self.hydrogen_species_id)
-            else None
-        )
+        expert_ids = self.route_species(species)
 
         # build radius graph once at max cutoff and filter per unique layer cutoff
 
@@ -763,7 +819,7 @@ class EGNNTrunk(Module):
                 core_flat,
                 virtual_flat,
                 *graph_cache[cutoff],
-                is_hydrogen = is_hydrogen
+                expert_ids = expert_ids
             )
 
         return tuple(
@@ -787,8 +843,7 @@ class PENNe(Module):
         edge_taper_exponent = 2,
         message_scale = 1e-2,
         vector_coeff_bound = 0.5,
-        use_moe = True,
-        hydrogen_species_id: int | None = HYDROGEN_ATOMIC_NUM,
+        moe_atomic_nums: int | tuple[int | tuple[int, ...], ...] | None = (HYDROGEN_ATOMIC_NUM,),
         use_pyg: bool | None = None,
         trunk: Module | None = None,
         virtual_site_cap = 0.8,
@@ -850,8 +905,7 @@ class PENNe(Module):
                 edge_taper_exponent = edge_taper_exponent,
                 message_scale = message_scale,
                 vector_coeff_bound = vector_coeff_bound,
-                use_moe = use_moe,
-                hydrogen_species_id = hydrogen_species_id,
+                moe_atomic_nums = moe_atomic_nums,
                 use_pyg = use_pyg
             )
 
@@ -895,6 +949,10 @@ class PENNe(Module):
     @property
     def depth(self):
         return getattr(self.trunk, 'depth', None)
+
+    @property
+    def num_experts(self):
+        return getattr(self.trunk, 'num_experts', None)
 
     def forward(
         self,

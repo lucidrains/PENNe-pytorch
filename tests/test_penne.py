@@ -1,10 +1,11 @@
 import pytest
 import torch
-from torch import allclose
+from torch import allclose, tensor
 
 param = pytest.mark.parametrize
 
-from PENNe_pytorch import PENNe, EGNNTrunk
+from x_mlps_pytorch import MLP
+from PENNe_pytorch import PENNe, EGNNTrunk, MoEMLP
 from PENNe_pytorch.PENNe import exists, pyg_radius_graph
 
 torch.set_default_dtype(torch.float64)
@@ -18,20 +19,30 @@ def random_orthogonal(reflect = False, dim = 3):
 @param('cutoffs', (5.0, (6.0, 6.0, 4.0)))
 @param('external_trunk', (False, True))
 @param('polarizable', (True, False))
-def test_equivariance(reflect, cutoffs, external_trunk, polarizable):
-    trunk = EGNNTrunk(cutoffs = cutoffs) if external_trunk else None
-    model = PENNe(cutoffs = cutoffs, trunk = trunk, polarizable = polarizable)
+@param('moe_atomic_nums,expected_experts', (
+    (None, 1),
+    ((1,), 2),
+    ((1, 6, 8), 4),
+    ((1, (6, 7, 8), (15, 16)), 4)
+))
+def test_equivariance(reflect, cutoffs, external_trunk, polarizable, moe_atomic_nums, expected_experts):
+    trunk = EGNNTrunk(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums) if external_trunk else None
+    model = PENNe(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums, trunk = trunk, polarizable = polarizable)
 
     if external_trunk:
         assert model.trunk is trunk
     else:
         assert isinstance(model.trunk, EGNNTrunk)
 
+    assert model.num_experts == expected_experts
+    expected_mlp_cls = MLP if expected_experts == 1 else MoEMLP
+    assert all(isinstance(layer.message_mlp, expected_mlp_cls) for layer in model.trunk.layers)
+
     R = random_orthogonal(reflect = reflect)
     T = torch.randn(1, 1, 3)
 
     species = torch.randint(0, 100, (2, 10))
-    species[:, ::2] = 1
+    species[:, :6] = tensor([1, 6, 7, 8, 15, 16])
     coords = torch.randn(2, 10, 3) * 2.
     resonant_charges = torch.randn(2, 10)
 
@@ -42,15 +53,16 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable):
     assert allclose(forces1, forces2 @ R, atol = 1e-6), 'forces are equivariant'
 
 @pytest.mark.skipif(not exists(pyg_radius_graph), reason = 'pyg-lib or torch-cluster not installed')
-def test_pyg_and_normal_pathway_invariance():
+@param('moe_atomic_nums', (None, (1,), (1, 6, 8), (1, (6, 7, 8), (15, 16))))
+def test_pyg_and_normal_pathway_invariance(moe_atomic_nums):
     species = torch.randint(0, 100, (2, 12))
-    species[:, ::2] = 1
+    species[:, :6] = tensor([1, 6, 7, 8, 15, 16])
     coords = torch.randn(2, 12, 3) * 3.
-    coords[0, 1] = coords[0, 0] + torch.tensor([6., 0., 0.])
+    coords[0, 1] = coords[0, 0] + tensor([6., 0., 0.])
     resonant_charges = torch.randn(2, 12)
 
-    model_normal = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), use_pyg = False)
-    model_pyg = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), use_pyg = True)
+    model_normal = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = False)
+    model_pyg = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = True)
     model_pyg.load_state_dict(model_normal.state_dict())
 
     e_normal, f_normal = model_normal(species, coords, resonant_charges = resonant_charges, return_forces = True)

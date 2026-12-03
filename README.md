@@ -24,6 +24,7 @@ model = PENNe(
     num_virtual_sites = 4,
     num_radial_basis = 16,
     mlp_hidden_dims = (256, 128),
+    moe_atomic_nums = (1,),         # atomic numbers / groups for MoE experts (+ default heavy expert); None or () for non-MoE
     sigma_pol = 6.0,                # polarization switching distance in angstroms
     dispersion_softening = 6.0      # dispersion softening radius in angstroms
 )
