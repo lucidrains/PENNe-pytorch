@@ -1,22 +1,26 @@
 from __future__ import annotations
-from functools import partial
-from math import pi
+from collections import deque
+from functools import lru_cache, partial
+from math import log, pi, sqrt
 
 import torch
-from torch import arange, Tensor
+from torch import arange, cat, stack, where, Tensor
 from torch.autograd import grad
 from torch.nn import Module, ModuleList, Linear, Embedding, Parameter, GELU
 import torch.nn.functional as F
+
+import torch_geometric
 
 # einstein notation
 
 # b - batch
 # n, i, j - atoms (center, neighbor)
+# e - sparse directed edges within cutoff (src j -> dst i)
 # d - scalar feature dimension
 # x - spatial coordinates (3)
 # c - vector channels (c1, c2 for virtual-site pairs)
 # k - virtual sites
-# m - particles per atom (core + virtual sites)
+# m - particles per atom (core + virtual sites) / u-series gaussian terms
 # a, p - flattened virtual sites / particles
 # f - radial basis functions
 # s - readout scalar terms
@@ -24,7 +28,7 @@ import torch.nn.functional as F
 import einx
 from einops import rearrange, repeat, reduce, einsum, pack, unpack
 
-from torch_einops_utils import device_dtype, exclusive_cumprod, Sequential
+from torch_einops_utils import device_dtype, exclusive_cumprod
 from torch_einops_utils.shape import shape, size
 
 from x_mlps_pytorch import MLP
@@ -32,6 +36,8 @@ from x_mlps_pytorch import MLP
 # constants
 
 NUM_CORES = 1
+HYDROGEN_ATOMIC_NUM = 1
+COULOMB_CONST = 332.06
 
 READOUT_SCALARS = (
     'short_range_energy',
@@ -40,6 +46,17 @@ READOUT_SCALARS = (
     'c6',
     'polarizability'
 )
+
+COULOMB_DAMPING_COEFFS = (1.0, 11 / 16, 3 / 16, 1 / 48)
+DISPERSION_SOFTENING_COEFFS = (3 / 8, 6 / 8, -1 / 8)
+TANH_OVER_R_COEFFS = (1.0, -1 / 3, 2 / 15, -17 / 315)
+
+# C1/C2 u-series parameters (Predescu et al. 2020, Table 1, b ≈ 1.63)
+
+USERIES_B = 1.62976708826776469
+USERIES_R0 = 2.75200266680234223
+USERIES_W0 = 1.00780697934380681
+USERIES_NUM_TERMS = 20
 
 # helpers
 
@@ -69,22 +86,18 @@ def resolve_cutoffs(
     assert not exists(depth) or len(cutoffs) == depth, f'expected {depth} cutoffs, got {len(cutoffs)}'
     return cutoffs
 
-def eval_poly(x, coeffs):
+def eval_poly(x: Tensor, coeffs: tuple[float, ...]):
     powers = exclusive_cumprod(repeat(x, '... -> ... p', p = len(coeffs)))
     return einsum(powers, x.new_tensor(coeffs), '... p, p -> ...')
-
-def poly_deriv_coeffs(coeffs, *, start_power = 1):
-    _, *higher_coeffs = coeffs
-    return tuple(power * coeff for power, coeff in enumerate(higher_coeffs, start = start_power))
 
 def sigmoid_range(t, low, high):
     return low + (high - low) * t.sigmoid()
 
 def safe_norm(t):
     sq = reduce(t.square(), '... x -> ...', 'sum')
-    is_zero = ~sq.bool()
-    safe_sq = torch.where(is_zero, torch.ones_like(sq), sq)
-    return torch.where(is_zero, torch.zeros_like(sq), safe_sq.sqrt())
+    is_zero = sq <= torch.finfo(t.dtype).eps ** 2
+    safe_sq = where(is_zero, 1., sq)
+    return where(is_zero, 0., safe_sq.sqrt())
 
 def pairwise_disp_and_dist(pos_a, pos_b = None):
     pos_b = default(pos_b, pos_a)
@@ -110,16 +123,61 @@ def flatten_particle_scalars(core_vals, site_vals, num_virtual_sites):
     packed, _ = pack([core_vals, site_vals], 'b n *')
     return rearrange(packed, 'b n m -> b (n m)')
 
-def cap_vector_norm(vectors, max_norm):
-    norms = safe_norm(vectors)
-    is_zero = ~norms.bool()
-    ones = torch.ones_like(norms)
-    safe_norms = torch.where(is_zero, ones, norms)
-    scale = torch.where(is_zero, ones, norms.tanh() / safe_norms)
+def cap_vector_norm(vectors, max_norm, *, taylor_thresh_sq = 1e-4):
+    r_sq = reduce(vectors.square(), '... x -> ...', 'sum')
+    is_small = r_sq < taylor_thresh_sq
+
+    r = where(is_small, 1., r_sq).sqrt()
+    scale = where(is_small, eval_poly(r_sq, TANH_OVER_R_COEFFS), r.tanh() / r)
     return max_norm * einx.multiply('..., ... x -> ... x', scale, vectors)
 
 def cutoff_envelope(distances, *, cutoff, exponent):
-    return F.relu(torch.ones_like(distances) - distances / cutoff).pow(exponent)
+    return F.relu(1. - distances / cutoff).pow(exponent)
+
+# radius graph
+
+has_pyg_radius = getattr(
+    torch_geometric.typing,
+    'WITH_RADIUS',
+    getattr(torch_geometric.typing, 'WITH_TORCH_CLUSTER', False)
+)
+pyg_radius_graph = torch_geometric.nn.radius_graph if has_pyg_radius else None
+
+@torch.no_grad()
+def build_radius_graph(
+    coords: Tensor,
+    cutoff: float,
+    *,
+    use_pyg: bool | None = None
+):
+    batch, num_atoms = shape(coords, '[b n] x')
+    device = coords.device
+
+    if num_atoms <= 1:
+        return torch.empty((2, 0), dtype = torch.long, device = device)
+
+    coords = coords.detach()
+    should_use_pyg = default(use_pyg, exists(pyg_radius_graph))
+
+    if should_use_pyg:
+        assert exists(pyg_radius_graph), 'use_pyg=True requires pyg-lib>=0.6.0 or torch-cluster'
+        coords_flat = rearrange(coords, 'b n x -> (b n) x')
+        batch_idx = repeat(arange(batch, device = device), 'b -> (b n)', n = num_atoms)
+        return pyg_radius_graph(
+            coords_flat,
+            r = float(cutoff),
+            batch = batch_idx,
+            loop = False,
+            max_num_neighbors = num_atoms,
+            flow = 'source_to_target'
+        )
+
+    dist = torch.cdist(coords, coords)
+    mask = (dist < cutoff) & off_diagonal_mask(num_atoms, device)
+    batch_idx, dst_local, src_local = mask.nonzero(as_tuple = True)
+
+    offset = batch_idx * num_atoms
+    return stack((src_local + offset, dst_local + offset), dim = 0)
 
 # nonbonded physics terms
 
@@ -128,7 +186,7 @@ def electrostatic_energy(
     charges,
     pair_mask,
     *,
-    coulomb_const = 332.06,
+    coulomb_const = COULOMB_CONST,
     pair_factor = 0.5
 ):
     charge_prod = einx.multiply('b i, b j -> b i j', charges, charges)
@@ -140,13 +198,12 @@ def coulomb_kernel(
     widths,
     *,
     clamp_dist = 0.1,
-    damping_coeffs: tuple[float, ...] = (1.0, 11 / 16, 3 / 16, 1 / 48),
+    damping_coeffs: tuple[float, ...] = COULOMB_DAMPING_COEFFS,
     rms_factor = 0.5
 ):
     clamped = distances.clamp(min = clamp_dist)
-    ones = torch.ones_like(clamped)
 
-    is_diffuse = widths.bool()
+    is_diffuse = widths > 0
     both_diffuse = einx.logical_and('b i, b j -> b i j', is_diffuse, is_diffuse)
     any_diffuse = einx.logical_or('b i, b j -> b i j', is_diffuse, is_diffuse)
 
@@ -154,13 +211,13 @@ def coulomb_kernel(
     width_sq_avg = einx.add('b i, b j -> b i j', width_sq, width_sq) * rms_factor
     width_sum = einx.add('b i, b j -> b i j', widths, widths)
 
-    rms_width = torch.where(both_diffuse, width_sq_avg, ones).sqrt()
-    pair_width = torch.where(both_diffuse, rms_width, width_sum)
+    rms_width = where(both_diffuse, width_sq_avg, 1.).sqrt()
+    pair_width = where(both_diffuse, rms_width, width_sum)
 
-    scaled = clamped / torch.where(any_diffuse, pair_width, ones)
-    damping = ones - eval_poly(scaled, damping_coeffs) * (-scaled).exp()
+    scaled = clamped / where(any_diffuse, pair_width, 1.)
+    damping = 1. - eval_poly(scaled, damping_coeffs) * (-scaled).exp()
 
-    return clamped.reciprocal() * torch.where(any_diffuse, damping, ones)
+    return clamped.reciprocal() * where(any_diffuse, damping, 1.)
 
 def coulomb_energy(
     distances,
@@ -168,40 +225,72 @@ def coulomb_energy(
     widths,
     pair_mask,
     *,
-    coulomb_const = 332.06,
+    coulomb_const = COULOMB_CONST,
     clamp_dist = 0.1
 ):
     kernel = coulomb_kernel(distances, widths, clamp_dist = clamp_dist)
     return electrostatic_energy(kernel, charges, pair_mask, coulomb_const = coulomb_const)
 
+@lru_cache(maxsize = 16)
+def useries_far_params(
+    device,
+    dtype,
+    b = USERIES_B,
+    r0 = USERIES_R0,
+    w0 = USERIES_W0,
+    num_terms = USERIES_NUM_TERMS
+):
+    pref = 2. * log(b) * r0 / sqrt(2. * pi)
+    inv_b = b ** -arange(num_terms, dtype = torch.float64)
+    weights = pref * cat((inv_b.new_tensor((w0,)), inv_b[1:]))
+    rates = 0.5 * (r0 * inv_b).square()
+    tail = pref * (b ** -num_terms) / (1. - 1. / b)
+    return weights.to(device = device, dtype = dtype), rates.to(device = device, dtype = dtype), tail
+
+def useries_far(
+    x: Tensor,
+    *,
+    b = USERIES_B,
+    r0 = USERIES_R0,
+    w0 = USERIES_W0,
+    num_terms = USERIES_NUM_TERMS,
+    deriv = False
+):
+    weights, rates, tail = useries_far_params(x.device, x.dtype, b, r0, w0, num_terms)
+    gaussians = einx.multiply('..., m -> ... m', -x, rates).exp()
+
+    if deriv:
+        return -einsum(gaussians, weights * rates, '... m, m -> ...')
+
+    return einsum(gaussians, weights, '... m, m -> ...') + tail
+
 def soft_coulomb_kernel(
     distances,
     *,
     sigma_pol = 6.0,
-    poly_coeffs: tuple[float, ...] = (15 / 8, -5 / 4, 3 / 8)
+    num_terms = USERIES_NUM_TERMS
 ):
-    x = (distances / sigma_pol).square()
-    near = eval_poly(x, poly_coeffs) / sigma_pol
-
     is_near = distances < sigma_pol
-    far = torch.where(is_near, torch.ones_like(distances), distances).reciprocal()
-    return torch.where(is_near, near, far)
+    x = where(is_near, (distances / sigma_pol).square(), 1.)
+
+    near = useries_far(x, num_terms = num_terms) / sigma_pol
+    far = where(is_near, 1., distances).reciprocal()
+    return where(is_near, near, far)
 
 def soft_coulomb_force_factor(
     distances,
     *,
     sigma_pol = 6.0,
-    poly_coeffs: tuple[float, ...] = (15 / 8, -5 / 4, 3 / 8),
+    num_terms = USERIES_NUM_TERMS,
     deriv_scale = -2.0,
     far_power = 3
 ):
-    x = (distances / sigma_pol).square()
-    dp_dx = eval_poly(x, poly_deriv_coeffs(poly_coeffs))
-    near = deriv_scale * dp_dx / (sigma_pol ** far_power)
-
     is_near = distances < sigma_pol
-    far = torch.where(is_near, torch.ones_like(distances), distances).pow(far_power).reciprocal()
-    return torch.where(is_near, near, far)
+    x = where(is_near, (distances / sigma_pol).square(), 1.)
+
+    near = deriv_scale * useries_far(x, num_terms = num_terms, deriv = True) / (sigma_pol ** far_power)
+    far = where(is_near, 1., distances).pow(far_power).reciprocal()
+    return where(is_near, near, far)
 
 def spring_energy(
     drude_disp,
@@ -211,11 +300,10 @@ def spring_energy(
     eps = 1e-12
 ):
     disp_sq = reduce(drude_disp.square(), 'b n k x -> b n k', 'sum')
-    ones = torch.ones_like(disp_sq)
-    cap_sq = spring_cap * spring_cap
-    ratio = (ones - disp_sq / cap_sq).clamp(min = eps)
+    cap_sq = spring_cap ** 2
+    ratio = (1. - disp_sq / cap_sq).clamp(min = eps)
 
-    site_energy = einx.multiply('b n, b n k -> b n k', spring_const * cap_sq, ones - ratio.sqrt())
+    site_energy = einx.multiply('b n, b n k -> b n k', spring_const * cap_sq, 1. - ratio.sqrt())
     return reduce(site_energy, 'b n k -> b', 'sum')
 
 def dispersion_energy(
@@ -223,7 +311,7 @@ def dispersion_energy(
     c6,
     *,
     softening_radius = 6.0,
-    softening_coeffs: tuple[float, ...] = (3 / 8, 6 / 8, -1 / 8),
+    softening_coeffs: tuple[float, ...] = DISPERSION_SOFTENING_COEFFS,
     harmonic_mean_factor = 2.0,
     dispersion_power = 6,
     pair_factor = 0.5
@@ -231,69 +319,115 @@ def dispersion_energy(
     num_atoms = size(nuclear_dist, 'b [i] j')
     off_diag = off_diagonal_mask(num_atoms, nuclear_dist.device)
 
-    u_sq = (nuclear_dist / softening_radius).square()
-    soft_dist = softening_radius * eval_poly(u_sq, softening_coeffs)
-    eff_dist = torch.where(nuclear_dist < softening_radius, soft_dist, nuclear_dist)
+    is_soft = nuclear_dist < softening_radius
+    u_sq = where(is_soft, (nuclear_dist / softening_radius).square(), 1.)
+    eff_dist = where(is_soft, softening_radius * eval_poly(u_sq, softening_coeffs), nuclear_dist)
 
     c6_pair = harmonic_mean_factor * einx.multiply('b i, b j -> b i j', c6, c6) / einx.add('b i, b j -> b i j', c6, c6)
 
-    safe_dist = einx.where('i j, b i j, b i j', off_diag, eff_dist, torch.ones_like(eff_dist))
-    inv_r_pow = einx.where('i j, b i j, b i j', off_diag, safe_dist.pow(dispersion_power).reciprocal(), torch.zeros_like(eff_dist))
+    safe_dist = einx.where('i j, b i j, -> b i j', off_diag, eff_dist, 1.)
+    inv_r_pow = einx.where('i j, b i j, -> b i j', off_diag, safe_dist.pow(dispersion_power).reciprocal(), 0.)
 
     return -pair_factor * reduce(c6_pair * inv_r_pow, 'b i j -> b', 'sum')
 
-@torch.no_grad()
-def relax_drude_sites(
+def drude_fixed_point_step(
+    drude_disp,
     coords,
     site_pos,
     all_charges,
     virtual_charges,
     spring_const,
+    site_to_all_mask,
     *,
-    coulomb_const = 332.06,
+    coulomb_const = COULOMB_CONST,
     sigma_pol = 6.0,
+    spring_cap = 1.0
+):
+    num_atoms, num_virtual_sites = shape(site_pos, 'b [n k] x')
+
+    relaxed_sites = site_pos + drude_disp
+    all_pos = flatten_particle_pos(coords, relaxed_sites)
+    sites_flat = rearrange(relaxed_sites, 'b n k x -> b (n k) x')
+    disp_vec, dist = pairwise_disp_and_dist(sites_flat, all_pos)
+
+    force_factor = einx.multiply(
+        'a p, b a p -> b a p',
+        site_to_all_mask.to(dist.dtype),
+        soft_coulomb_force_factor(dist, sigma_pol = sigma_pol)
+    )
+
+    raw_field = einsum(force_factor, all_charges, disp_vec, 'b a p, b p, b a p x -> b a x')
+    raw_field = rearrange(raw_field, 'b (n k) x -> b n k x', n = num_atoms, k = num_virtual_sites)
+
+    field_to_disp = coulomb_const * virtual_charges / spring_const
+    harmonic_disp = einx.multiply('b n, b n k x -> b n k x', field_to_disp, raw_field)
+    harmonic_disp_sq = reduce(harmonic_disp.square(), 'b n k x -> b n k', 'sum')
+
+    disp_scale = (1. + harmonic_disp_sq / (spring_cap ** 2)).rsqrt()
+    return einx.multiply('b n k x, b n k -> b n k x', harmonic_disp, disp_scale)
+
+def anderson_extrapolate(x, residual, dx_hist, df_hist, damping, reg):
+    dx = stack(tuple(dx_hist), dim = -1)
+    df = stack(tuple(df_hist), dim = -1)
+
+    gram = einsum(df, df, 'b d m1, b d m2 -> b m1 m2')
+    rhs = einsum(df, residual, 'b d m, b d -> b m')
+
+    eye = torch.eye(len(df_hist), **device_dtype(gram))
+    scale = gram.diagonal(dim1 = -2, dim2 = -1).mean(dim = -1).clamp(min = 1e-12)
+    reg_gram = gram + einx.multiply('b, m1 m2 -> b m1 m2', reg * scale, eye)
+
+    weights = torch.linalg.solve(reg_gram, rhs)
+    return x + damping * residual - einsum(dx + damping * df, weights, 'b d m, b m -> b d')
+
+@torch.no_grad()
+def relax_drude_sites(
+    step_fn,
+    site_pos,
+    *,
     spring_cap = 1.0,
     max_iter = 50,
     tol = 1e-7,
-    damping = 0.5
+    damping = 0.5,
+    anderson_depth = 8,
+    anderson_reg = 1e-10
 ):
     num_atoms, num_virtual_sites = shape(site_pos, 'b [n k] x')
-    num_particles_per_atom = size(all_charges, 'b [p]') // num_atoms
+    eff_tol = max(tol, 10.0 * torch.finfo(site_pos.dtype).eps)
+    safe_cap = 0.99 * spring_cap
 
     drude_disp = torch.zeros_like(site_pos)
-    diff_atom_mask = interatomic_mask(num_atoms, num_virtual_sites, num_particles_per_atom, device = site_pos.device)
-
-    field_to_disp = coulomb_const * virtual_charges / spring_const
-    cap_sq = spring_cap * spring_cap
+    dx_hist = deque(maxlen = max(anderson_depth, 0))
+    df_hist = deque(maxlen = max(anderson_depth, 0))
+    prev_x = prev_f = None
 
     for _ in range(max_iter):
-        relaxed_sites = site_pos + drude_disp
+        target_disp = step_fn(drude_disp)
+        residual = target_disp - drude_disp
 
-        all_pos = flatten_particle_pos(coords, relaxed_sites)
-        sites_flat = rearrange(relaxed_sites, 'b n k x -> b (n k) x')
-        disp_vec, dist = pairwise_disp_and_dist(sites_flat, all_pos)
+        if safe_norm(residual).max() < eff_tol:
+            return target_disp
 
-        force_factor = einx.multiply(
-            'a p, b a p -> b a p',
-            diff_atom_mask.to(dist.dtype),
-            soft_coulomb_force_factor(dist, sigma_pol = sigma_pol)
-        )
+        x = rearrange(drude_disp, 'b n k x -> b (n k x)')
+        f = rearrange(residual, 'b n k x -> b (n k x)')
 
-        raw_field = einsum(force_factor, all_charges, disp_vec, 'b a p, b p, b a p x -> b a x')
-        raw_field = rearrange(raw_field, 'b (n k) x -> b n k x', n = num_atoms, k = num_virtual_sites)
+        if exists(prev_x) and anderson_depth > 0:
+            dx_hist.append(x - prev_x)
+            df_hist.append(f - prev_f)
 
-        harmonic_disp = einx.multiply('b n, b n k x -> b n k x', field_to_disp, raw_field)
-        harmonic_disp_sq = reduce(harmonic_disp.square(), 'b n k x -> b n k', 'sum')
-        disp_scale = (torch.ones_like(harmonic_disp_sq) + harmonic_disp_sq / cap_sq).rsqrt()
+        prev_x, prev_f = x, f
+        damped = torch.lerp(drude_disp, target_disp, damping)
 
-        target_disp = einx.multiply('b n k x, b n k -> b n k x', harmonic_disp, disp_scale)
-        next_disp = torch.lerp(drude_disp, target_disp, damping)
+        if not df_hist:
+            drude_disp = damped
+            continue
 
-        converged = safe_norm(next_disp - drude_disp).max() < tol
-        drude_disp = next_disp
+        extrap = anderson_extrapolate(x, f, dx_hist, df_hist, damping, anderson_reg)
+        candidate = rearrange(extrap, 'b (n k x) -> b n k x', n = num_atoms, k = num_virtual_sites)
 
-        if converged:
-            break
+        max_norm = reduce(safe_norm(candidate), 'b n k -> b', 'max')
+        invalid = (max_norm >= safe_cap) | ~torch.isfinite(max_norm)
+        drude_disp = einx.where('b, b n k x, b n k x -> b n k x', invalid, damped, candidate)
 
     return drude_disp
 
@@ -306,33 +440,51 @@ def polarization_energy(
     all_charges,
     diff_atom_mask,
     *,
-    coulomb_const = 332.06,
+    coulomb_const = COULOMB_CONST,
     sigma_pol = 6.0,
     spring_cap = 1.0,
     min_spring_const = 1e-8,
     max_iter = 50,
     tol = 1e-7,
-    damping = 0.5
+    damping = 0.5,
+    anderson_depth = 8,
+    differentiable_adjoint = True
 ):
-    num_virtual_sites = size(site_pos, 'b n [k] x')
+    num_atoms, num_virtual_sites = shape(site_pos, 'b [n k] x')
+    num_particles_per_atom = size(all_charges, 'b [p]') // num_atoms
+    site_to_all_mask = interatomic_mask(num_atoms, num_virtual_sites, num_particles_per_atom, device = site_pos.device)
 
     spring_const = (
         num_virtual_sites * virtual_charges.square() * coulomb_const / polarizability
     ).clamp(min = min_spring_const)
 
-    drude_disp = relax_drude_sites(
-        coords,
-        site_pos,
-        all_charges,
-        virtual_charges,
-        spring_const,
+    step_fn = partial(
+        drude_fixed_point_step,
+        coords = coords,
+        site_pos = site_pos,
+        all_charges = all_charges,
+        virtual_charges = virtual_charges,
+        spring_const = spring_const,
+        site_to_all_mask = site_to_all_mask,
         coulomb_const = coulomb_const,
         sigma_pol = sigma_pol,
+        spring_cap = spring_cap
+    )
+
+    drude_disp = relax_drude_sites(
+        step_fn,
+        site_pos,
         spring_cap = spring_cap,
         max_iter = max_iter,
         tol = tol,
-        damping = damping
+        damping = damping,
+        anderson_depth = anderson_depth
     )
+
+    # one differentiable fixed-point step attaches the local spring-Hessian adjoint (section S1.6.5)
+
+    if differentiable_adjoint and torch.is_grad_enabled():
+        drude_disp = step_fn(drude_disp)
 
     relaxed_pos = flatten_particle_pos(coords, site_pos + drude_disp)
     _, relaxed_dist = pairwise_disp_and_dist(relaxed_pos)
@@ -370,6 +522,37 @@ class FourierRadialBasis(Module):
         angles = einx.multiply('..., f -> ... f', distances * (pi / self.cutoff), self.freqs)
         return einx.multiply('... f, ... -> ... f', angles.sin(), envelope)
 
+class TwoExpertMLP(Module):
+    def __init__(
+        self,
+        *dims,
+        activation = None
+    ):
+        super().__init__()
+        activation = default(activation, GELU())
+        self.dim_out = dims[-1]
+        self.heavy_expert = MLP(*dims, activation = activation)
+        self.hydrogen_expert = MLP(*dims, activation = activation)
+
+    def forward(
+        self,
+        x: Tensor,
+        is_hydrogen: Tensor | None = None
+    ):
+        if not exists(is_hydrogen) or not is_hydrogen.any():
+            return self.heavy_expert(x)
+
+        if is_hydrogen.all():
+            return self.hydrogen_expert(x)
+
+        h_idx, = is_hydrogen.nonzero(as_tuple = True)
+        heavy_idx, = (~is_hydrogen).nonzero(as_tuple = True)
+
+        out = x.new_zeros((*x.shape[:-1], self.dim_out))
+        out = out.index_copy(0, h_idx, self.hydrogen_expert(x[h_idx]))
+        out = out.index_copy(0, heavy_idx, self.heavy_expert(x[heavy_idx]))
+        return out
+
 class EGNNLayer(Module):
     def __init__(
         self,
@@ -382,11 +565,14 @@ class EGNNLayer(Module):
         radial_envelope_exponent = 6,
         edge_taper_exponent = 2,
         message_scale = 1e-2,
-        vector_coeff_bound = 0.5
+        vector_coeff_bound = 0.5,
+        use_moe = True
     ):
         super().__init__()
+        self.cutoff = cutoff
         self.message_scale = message_scale
         self.vector_coeff_bound = vector_coeff_bound
+        self.use_moe = use_moe
 
         self.radial_basis = FourierRadialBasis(
             num_radial_basis,
@@ -405,70 +591,83 @@ class EGNNLayer(Module):
         self.to_center_node = Linear(dim_node, dim_interaction, bias = False)
         self.to_neighbor_node = Linear(dim_node, dim_interaction)
 
-        self.message_mlp = Sequential(
-            GELU(),
-            MLP(dim_interaction, *mlp_rest_dims, dim_node, activation = GELU())
-        )
+        mlp_cls = TwoExpertMLP if use_moe else MLP
+        self.message_mlp = mlp_cls(dim_interaction, *mlp_rest_dims, dim_node, activation = GELU())
 
     def forward(
         self,
-        scalar_feats,
-        vector_feats,
-        core_charges,
-        virtual_charges,
-        nuclear_disp,
-        nuclear_dist
+        scalar_feats: Tensor,
+        vector_feats: Tensor,
+        core_charges: Tensor,
+        virtual_charges: Tensor,
+        edge_index: Tensor,
+        edge_disp: Tensor,
+        edge_dist: Tensor,
+        is_hydrogen: Tensor | None = None
     ):
-        num_atoms = size(scalar_feats, 'b [n] d')
-        num_vector_channels = size(vector_feats, 'b n [c] x')
+        if edge_index.numel() == 0:
+            return scalar_feats, vector_feats, virtual_charges
 
-        # pairwise virtual-site geometry (eq. S1)
+        num_total_atoms = size(scalar_feats, '[n] d')
+        num_vector_channels = size(vector_feats, 'n [c] x')
 
-        nuclear_virtual_disp = einx.add('b i j x, b i c x -> b i j c x', nuclear_disp, vector_feats)
+        src, dst = edge_index
+
+        # sparse pairwise virtual-site geometry (eq. S1)
+
+        vec_i, vec_j = vector_feats[dst], vector_feats[src]
+
+        nuclear_virtual_disp = einx.add('e x, e c x -> e c x', edge_disp, vec_i)
         nuclear_virtual_dist = safe_norm(nuclear_virtual_disp)
 
-        virtual_virtual_disp = einx.subtract('b i j c1 x, b j c2 x -> b i j c1 c2 x', nuclear_virtual_disp, vector_feats)
+        virtual_virtual_disp = einx.subtract('e c1 x, e c2 x -> e c1 c2 x', nuclear_virtual_disp, vec_j)
         virtual_virtual_dist = safe_norm(virtual_virtual_disp)
-        rel_virtual_virtual_dist = einx.subtract('b i j c1 c2, b i j -> b i j c1 c2', virtual_virtual_dist, nuclear_dist)
+        rel_virtual_virtual_dist = einx.subtract('e c1 c2, e -> e c1 c2', virtual_virtual_dist, edge_dist)
 
         # fourier radial basis (eq. S2)
 
-        nuclear_basis = self.radial_basis(nuclear_dist)
-        nuclear_virtual_basis = rearrange(self.radial_basis(nuclear_virtual_dist), 'b i j c f -> b i j (c f)')
-        rel_virtual_virtual_dist = rearrange(rel_virtual_virtual_dist, 'b i j c1 c2 -> b i j (c1 c2)')
+        nuclear_basis = self.radial_basis(edge_dist)
+        nuclear_virtual_basis = rearrange(self.radial_basis(nuclear_virtual_dist), 'e c f -> e (c f)')
+        rel_virtual_virtual_dist = rearrange(rel_virtual_virtual_dist, 'e c1 c2 -> e (c1 c2)')
 
-        # interaction space and message mlp (eq. S4)
+        # interaction space and H/heavy-atom MoE message mlp (eq. S4)
 
-        node_feats, node_packed_shape = pack([scalar_feats, core_charges, virtual_charges], 'b n *')
+        node_feats, node_packed_shape = pack([scalar_feats, core_charges, virtual_charges], 'n *')
 
-        interaction = (
+        center_proj = self.to_center_node(node_feats)
+        neighbor_proj = self.to_neighbor_node(node_feats)
+
+        interaction = F.gelu(
             self.to_nuclear_pair(nuclear_basis)
             + self.to_nuclear_virtual(nuclear_virtual_basis)
             + self.to_virtual_virtual(rel_virtual_virtual_dist)
-            + einx.add('b i d, b j d -> b i j d', self.to_center_node(node_feats), self.to_neighbor_node(node_feats))
+            + center_proj[dst]
+            + neighbor_proj[src]
         )
 
-        messages = self.message_mlp(interaction)
+        if self.use_moe:
+            edge_is_hydrogen = is_hydrogen[dst] if exists(is_hydrogen) else None
+            messages = self.message_mlp(interaction, edge_is_hydrogen)
+        else:
+            messages = self.message_mlp(interaction)
 
         # edge taper and rescale (eq. S3)
 
-        off_diag = off_diagonal_mask(num_atoms, scalar_feats.device)
-        edge_taper = self.edge_taper(nuclear_dist)
-        edge_taper = einx.multiply('i j, b i j -> b i j', off_diag.to(edge_taper.dtype), edge_taper)
-
-        messages = self.message_scale * einx.multiply('b i j, b i j d -> b i j d', edge_taper, messages)
-        delta_scalar, charge_flow, vector_coeffs = unpack(messages, node_packed_shape, 'b i j *')
+        edge_taper = self.edge_taper(edge_dist)
+        messages = self.message_scale * einx.multiply('e, e d -> e d', edge_taper, messages)
+        delta_scalar, charge_flow, vector_coeffs = unpack(messages, node_packed_shape, 'e *')
         vector_coeffs = self.vector_coeff_bound * vector_coeffs.tanh()
 
-        # updates (eq. S5, S6, S7)
+        # sparse node aggregation updates (eq. S5, S6, S7)
 
-        scalar_feats = scalar_feats + reduce(delta_scalar, 'b i j d -> b i d', 'sum')
+        scalar_feats = scalar_feats.index_add(0, dst, delta_scalar)
 
-        antisym_charge_flow = charge_flow - rearrange(charge_flow, 'b i j -> b j i')
-        charge_transfer = reduce(antisym_charge_flow, 'b i j -> b i', 'sum') / num_vector_channels
-        virtual_charges = einx.subtract('b n c, b n -> b n c', virtual_charges, charge_transfer)
+        net_charge_flow = scalar_feats.new_zeros((num_total_atoms,))
+        net_charge_flow = net_charge_flow.index_add(0, dst, charge_flow).index_add(0, src, -charge_flow)
+        virtual_charges = einx.subtract('n c, n -> n c', virtual_charges, net_charge_flow / num_vector_channels)
 
-        vector_feats = vector_feats + einsum(vector_coeffs, nuclear_virtual_disp, 'b i j c, b i j c x -> b i c x')
+        vec_updates = einsum(vector_coeffs, nuclear_virtual_disp, 'e c, e c x -> e c x')
+        vector_feats = vector_feats.index_add(0, dst, vec_updates)
 
         return scalar_feats, vector_feats, virtual_charges
 
@@ -485,13 +684,18 @@ class EGNNTrunk(Module):
         radial_envelope_exponent = 6,
         edge_taper_exponent = 2,
         message_scale = 1e-2,
-        vector_coeff_bound = 0.5
+        vector_coeff_bound = 0.5,
+        use_moe = True,
+        hydrogen_species_id: int | None = HYDROGEN_ATOMIC_NUM,
+        use_pyg: bool | None = None
     ):
         super().__init__()
         cutoffs = resolve_cutoffs(cutoffs, depth = depth)
 
         self.depth = len(cutoffs)
         self.cutoffs = cutoffs
+        self.hydrogen_species_id = hydrogen_species_id
+        self.use_pyg = use_pyg
 
         self.layers = ModuleList([
             EGNNLayer(
@@ -503,32 +707,69 @@ class EGNNTrunk(Module):
                 radial_envelope_exponent = radial_envelope_exponent,
                 edge_taper_exponent = edge_taper_exponent,
                 message_scale = message_scale,
-                vector_coeff_bound = vector_coeff_bound
+                vector_coeff_bound = vector_coeff_bound,
+                use_moe = use_moe
             )
             for cutoff in cutoffs
         ])
 
     def forward(
         self,
-        scalar_feats,
-        vector_feats,
-        core_charges,
-        virtual_charges,
-        coords
+        scalar_feats: Tensor,
+        vector_feats: Tensor,
+        core_charges: Tensor,
+        virtual_charges: Tensor,
+        coords: Tensor,
+        species: Tensor | None = None
     ):
-        nuclear_disp, nuclear_dist = pairwise_disp_and_dist(coords)
+        if self.depth == 0:
+            return scalar_feats, vector_feats, virtual_charges
 
-        for layer in self.layers:
-            scalar_feats, vector_feats, virtual_charges = layer(
-                scalar_feats,
-                vector_feats,
-                core_charges,
-                virtual_charges,
-                nuclear_disp,
-                nuclear_dist
+        batch, num_atoms = shape(scalar_feats, '[b n] d')
+
+        coords_flat, scalar_flat, vector_flat, core_flat, virtual_flat = (
+            rearrange(t, 'b n ... -> (b n) ...')
+            for t in (coords, scalar_feats, vector_feats, core_charges, virtual_charges)
+        )
+
+        is_hydrogen = (
+            rearrange(species == self.hydrogen_species_id, 'b n -> (b n)')
+            if exists(species) and exists(self.hydrogen_species_id)
+            else None
+        )
+
+        # build radius graph once at max cutoff and filter per unique layer cutoff
+
+        edge_index = build_radius_graph(
+            coords,
+            cutoff = max(self.cutoffs),
+            use_pyg = self.use_pyg
+        )
+
+        src, dst = edge_index
+        edge_disp = coords_flat[dst] - coords_flat[src]
+        edge_dist = safe_norm(edge_disp)
+
+        def edges_within(cutoff):
+            keep = edge_dist < cutoff
+            return edge_index[:, keep], edge_disp[keep], edge_dist[keep]
+
+        graph_cache = {cutoff: edges_within(cutoff) for cutoff in set(self.cutoffs)}
+
+        for layer, cutoff in zip(self.layers, self.cutoffs):
+            scalar_flat, vector_flat, virtual_flat = layer(
+                scalar_flat,
+                vector_flat,
+                core_flat,
+                virtual_flat,
+                *graph_cache[cutoff],
+                is_hydrogen = is_hydrogen
             )
 
-        return scalar_feats, vector_feats, virtual_charges
+        return tuple(
+            rearrange(t, '(b n) ... -> b n ...', b = batch, n = num_atoms)
+            for t in (scalar_flat, vector_flat, virtual_flat)
+        )
 
 class PENNe(Module):
     def __init__(
@@ -546,8 +787,12 @@ class PENNe(Module):
         edge_taper_exponent = 2,
         message_scale = 1e-2,
         vector_coeff_bound = 0.5,
+        use_moe = True,
+        hydrogen_species_id: int | None = HYDROGEN_ATOMIC_NUM,
+        use_pyg: bool | None = None,
         trunk: Module | None = None,
         virtual_site_cap = 0.8,
+        init_core_charge = 1.0,
         init_polarizability = 1.0,
         polarizability_delta_scale = 0.1,
         polarizability_range: tuple[float, float] = (1e-3, 7.0),
@@ -557,7 +802,7 @@ class PENNe(Module):
         core_charge_offset = 1.0,
         core_charge_alpha_offset = 0.2,
         width_range: tuple[float, float] = (0.01, 0.2),
-        coulomb_const = 332.06,
+        coulomb_const = COULOMB_CONST,
         coulomb_clamp = 0.1,
         dispersion_softening = 6.0,
         sigma_pol = 6.0,
@@ -565,7 +810,9 @@ class PENNe(Module):
         min_spring_const = 1e-8,
         scf_max_iter = 50,
         scf_tol = 1e-7,
-        scf_damping = 0.5
+        scf_damping = 0.5,
+        scf_anderson_depth = 8,
+        polarizable = True
     ):
         super().__init__()
         self.num_vector_channels = num_vector_channels
@@ -580,11 +827,12 @@ class PENNe(Module):
         self.core_charge_offset = core_charge_offset
         self.core_charge_alpha_offset = core_charge_alpha_offset
         self.width_range = width_range
+        self.polarizable = polarizable
 
         # per-species parameters before message passing (section S1.2)
 
         self.species_embed = Embedding(num_species, dim)
-        self.species_core_charge = Parameter(torch.randn(num_species))
+        self.species_core_charge = Parameter(torch.full((num_species,), init_core_charge))
         self.species_polarizability = Parameter(torch.full((num_species,), init_polarizability))
         self.species_width_logit = Parameter(torch.zeros(num_species))
 
@@ -601,12 +849,15 @@ class PENNe(Module):
                 radial_envelope_exponent = radial_envelope_exponent,
                 edge_taper_exponent = edge_taper_exponent,
                 message_scale = message_scale,
-                vector_coeff_bound = vector_coeff_bound
+                vector_coeff_bound = vector_coeff_bound,
+                use_moe = use_moe,
+                hydrogen_species_id = hydrogen_species_id,
+                use_pyg = use_pyg
             )
 
         self.trunk = trunk
 
-        # readout (section S1.5)
+        # readout (section S1.5; no mixture of experts)
 
         readout_dim_in = dim + NUM_CORES + num_vector_channels + num_vector_channels
         self.readout_mlp = MLP(readout_dim_in, *mlp_hidden_dims, len(READOUT_SCALARS), activation = GELU())
@@ -633,7 +884,8 @@ class PENNe(Module):
             min_spring_const = min_spring_const,
             max_iter = scf_max_iter,
             tol = scf_tol,
-            damping = scf_damping
+            damping = scf_damping,
+            anderson_depth = scf_anderson_depth
         )
 
     @property
@@ -657,7 +909,7 @@ class PENNe(Module):
         batch, num_atoms = shape(species, '[b n]')
         coord_dim = size(coords, 'b n [x]', b = batch, n = num_atoms)
 
-        # initial features
+        # initial features (section S1.2)
 
         scalar_feats = self.species_embed(species)
         init_core_charges = self.species_core_charge[species]
@@ -676,14 +928,15 @@ class PENNe(Module):
             **device_dtype(coords)
         )
 
-        # message passing
+        # message passing (sections S1.3, S1.4)
 
         scalar_feats, vector_feats, virtual_charges = self.trunk(
             scalar_feats,
             vector_feats,
             init_core_charges,
             virtual_charges,
-            coords
+            coords,
+            species = species
         )
 
         # readout (section S1.5)
@@ -725,7 +978,20 @@ class PENNe(Module):
 
         e_coul = self.coulomb_energy(all_dist, all_charges, all_widths, diff_atom_mask)
         e_disp = self.dispersion_energy(nuclear_dist, c6)
-        e_pol = self.polarization_energy(coords, site_pos, virtual_site_charges, polarizability, all_dist, all_charges, diff_atom_mask)
+
+        e_pol = torch.zeros_like(e_coul)
+
+        if self.polarizable:
+            e_pol = self.polarization_energy(
+                coords,
+                site_pos,
+                virtual_site_charges,
+                polarizability,
+                all_dist,
+                all_charges,
+                diff_atom_mask,
+                differentiable_adjoint = self.training
+            )
 
         # total energy (eq. 1)
 

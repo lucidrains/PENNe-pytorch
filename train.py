@@ -46,9 +46,14 @@ def load_ethanol(num_samples = 16, data_dir = './data'):
 # loss (section S1.7 pairwise monomer energy differences)
 
 def pairwise_energy_loss(pred, target, *, scale = 2.0 ** -0.5):
+    num_samples = pred.shape[0]
+    if num_samples <= 1:
+        return pred.new_zeros(())
+
     pred_diff = einx.subtract('i, j -> i j', pred, pred) * scale
     target_diff = einx.subtract('i, j -> i j', target, target) * scale
-    return F.mse_loss(pred_diff, target_diff)
+    off_diag = ~torch.eye(num_samples, device = pred.device, dtype = torch.bool)
+    return F.mse_loss(pred_diff[off_diag], target_diff[off_diag])
 
 # train
 
