@@ -34,7 +34,7 @@ coords = torch.randn(2, 10, 3)
 energy, forces = model(species, coords, return_forces = True) # (2,), (2, 10, 3)
 ```
 
-## Citations (wip)
+## Citations
 
 ```bibtex
 @misc{dick2026penneenablingquantummechanicalaccuracy,
