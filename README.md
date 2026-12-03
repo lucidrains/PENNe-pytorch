@@ -1,3 +1,5 @@
+<img src="./fig5.png" width="450px"></img>
+
 ## PENNe-pytorch (wip)
 
 Implementation of [PENNe](https://arxiv.org/abs/2612.04288v1), Enabling Quantum-Mechanical Accuracy at Biomolecular Scale
