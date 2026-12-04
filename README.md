@@ -33,6 +33,9 @@ species = torch.randint(0, 100, (2, 10))
 coords = torch.randn(2, 10, 3)
 
 energy, forces = model(species, coords, return_forces = True) # (2,), (2, 10, 3)
+
+energy, forces, intermediates = model(species, coords, return_forces = True, return_intermediates = True)
+# intermediates.coords, intermediates.virtual_site_coords, intermediates.relaxed_virtual_site_coords, intermediates.energies, ...
 ```
 
 ## Citations

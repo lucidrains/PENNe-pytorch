@@ -5,7 +5,7 @@ from torch import allclose, tensor
 param = pytest.mark.parametrize
 
 from x_mlps_pytorch import MLP
-from PENNe_pytorch import PENNe, EGNNTrunk, MoEMLP
+from PENNe_pytorch import PENNe, PENNeIntermediates, EnergyBreakdown, EGNNTrunk, MoEMLP
 from PENNe_pytorch.PENNe import exists, pyg_radius_graph
 
 torch.set_default_dtype(torch.float64)
@@ -53,11 +53,24 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, m
         mask[0, 7:] = False
         mask[1, 8:] = False
 
-    energy1, forces1 = model(species, coords @ R + T, resonant_charges = resonant_charges, mask = mask, return_forces = True)
-    energy2, forces2 = model(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True)
+    energy1, forces1, inter1 = model(species, coords @ R + T, resonant_charges = resonant_charges, mask = mask, return_all = True)
+    energy2, forces2, inter2 = model(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True, return_intermediates = True)
 
+    assert isinstance(inter2, PENNeIntermediates) and isinstance(inter2.energies, EnergyBreakdown)
     assert allclose(energy1, energy2, atol = 1e-6), 'energy is invariant'
     assert allclose(forces1, forces2 @ R, atol = 1e-6), 'forces are equivariant'
+    assert allclose(sum(inter2.energies), energy2, atol = 1e-10), 'energy breakdown sums to total'
+    assert allclose(inter1.coords, inter2.coords @ R + T, atol = 1e-6)
+    assert allclose(inter1.virtual_site_coords, inter2.virtual_site_coords @ R + T, atol = 1e-6)
+    assert allclose(inter1.relaxed_virtual_site_coords, inter2.relaxed_virtual_site_coords @ R + T, atol = 1e-6)
+    assert allclose(inter1.drude_disp, inter2.drude_disp @ R, atol = 1e-6)
+    assert allclose(inter1.scalar_feats, inter2.scalar_feats, atol = 1e-6)
+    assert allclose(inter1.vector_feats, inter2.vector_feats @ R, atol = 1e-6)
+    assert allclose(inter1.core_charges, inter2.core_charges, atol = 1e-6)
+    assert allclose(inter1.virtual_site_charges, inter2.virtual_site_charges, atol = 1e-6)
+
+    if not polarizable:
+        assert allclose(inter2.drude_disp, torch.zeros_like(inter2.drude_disp), atol = 1e-12)
 
     if use_mask:
         assert allclose(forces2[~mask], torch.zeros_like(forces2[~mask]), atol = 1e-12), 'masked forces should be zero'
