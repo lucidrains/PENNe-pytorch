@@ -19,13 +19,14 @@ def random_orthogonal(reflect = False, dim = 3):
 @param('cutoffs', (5.0, (6.0, 6.0, 4.0)))
 @param('external_trunk', (False, True))
 @param('polarizable', (True, False))
+@param('use_mask', (False, True))
 @param('moe_atomic_nums,expected_experts', (
     (None, 1),
     ((1,), 2),
     ((1, 6, 8), 4),
     ((1, (6, 7, 8), (15, 16)), 4)
 ))
-def test_equivariance(reflect, cutoffs, external_trunk, polarizable, moe_atomic_nums, expected_experts):
+def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, moe_atomic_nums, expected_experts):
     trunk = EGNNTrunk(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums) if external_trunk else None
     model = PENNe(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums, trunk = trunk, polarizable = polarizable)
 
@@ -46,29 +47,48 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable, moe_atomic_
     coords = torch.randn(2, 10, 3) * 2.
     resonant_charges = torch.randn(2, 10)
 
-    energy1, forces1 = model(species, coords @ R + T, resonant_charges = resonant_charges, return_forces = True)
-    energy2, forces2 = model(species, coords, resonant_charges = resonant_charges, return_forces = True)
+    mask = None
+    if use_mask:
+        mask = torch.ones(2, 10, dtype = torch.bool)
+        mask[0, 7:] = False
+        mask[1, 8:] = False
+
+    energy1, forces1 = model(species, coords @ R + T, resonant_charges = resonant_charges, mask = mask, return_forces = True)
+    energy2, forces2 = model(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True)
 
     assert allclose(energy1, energy2, atol = 1e-6), 'energy is invariant'
     assert allclose(forces1, forces2 @ R, atol = 1e-6), 'forces are equivariant'
 
+    if use_mask:
+        assert allclose(forces2[~mask], torch.zeros_like(forces2[~mask]), atol = 1e-12), 'masked forces should be zero'
+        e_unpad, f_unpad = model(species[:1, :7], coords[:1, :7], resonant_charges = resonant_charges[:1, :7], return_forces = True)
+        assert allclose(energy2[:1], e_unpad, atol = 1e-6), 'masked energy matches unpadded'
+        assert allclose(forces2[:1, :7], f_unpad, atol = 1e-6), 'masked forces match unpadded'
+
 @pytest.mark.skipif(not exists(pyg_radius_graph), reason = 'pyg-lib or torch-cluster not installed')
+@param('use_mask', (False, True))
 @param('moe_atomic_nums', (None, (1,), (1, 6, 8), (1, (6, 7, 8), (15, 16))))
-def test_pyg_and_normal_pathway_invariance(moe_atomic_nums):
+def test_pyg_and_normal_pathway_invariance(use_mask, moe_atomic_nums):
     species = torch.randint(0, 100, (2, 12))
     species[:, :6] = tensor([1, 6, 7, 8, 15, 16])
     coords = torch.randn(2, 12, 3) * 3.
     coords[0, 1] = coords[0, 0] + tensor([6., 0., 0.])
     resonant_charges = torch.randn(2, 12)
 
+    mask = None
+    if use_mask:
+        mask = torch.ones(2, 12, dtype = torch.bool)
+        mask[0, 8:] = False
+        mask[1, 10:] = False
+
     model_normal = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = False)
     model_pyg = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = True)
     model_pyg.load_state_dict(model_normal.state_dict())
 
-    e_normal, f_normal = model_normal(species, coords, resonant_charges = resonant_charges, return_forces = True)
+    e_normal, f_normal = model_normal(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True)
     (e_normal.sum() + f_normal.square().sum()).backward()
 
-    e_pyg, f_pyg = model_pyg(species, coords, resonant_charges = resonant_charges, return_forces = True)
+    e_pyg, f_pyg = model_pyg(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True)
     (e_pyg.sum() + f_pyg.square().sum()).backward()
 
     assert allclose(e_normal, e_pyg, atol = 1e-10)

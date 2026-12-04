@@ -171,6 +171,7 @@ def build_radius_graph(
     coords: Tensor,
     cutoff: float,
     *,
+    mask: Tensor | None = None,
     use_pyg: bool | None = None
 ):
     batch, num_atoms = shape(coords, '[b n] x')
@@ -180,13 +181,13 @@ def build_radius_graph(
         return torch.empty((2, 0), dtype = torch.long, device = device)
 
     coords = coords.detach()
-    should_use_pyg = default(use_pyg, exists(pyg_radius_graph))
+    should_use_pyg = default(use_pyg, exists(pyg_radius_graph) and not coords.is_mps)
 
     if should_use_pyg:
         assert exists(pyg_radius_graph), 'use_pyg=True requires pyg-lib>=0.6.0 or torch-cluster'
-        coords_flat = rearrange(coords, 'b n x -> (b n) x')
-        batch_idx = repeat(arange(batch, device = device), 'b -> (b n)', n = num_atoms)
-        return pyg_radius_graph(
+        coords_flat = rearrange(coords, 'b n x -> (b n) x').contiguous()
+        batch_idx = repeat(arange(batch, device = device), 'b -> (b n)', n = num_atoms).contiguous()
+        edge_index = pyg_radius_graph(
             coords_flat,
             r = float(cutoff),
             batch = batch_idx,
@@ -194,10 +195,18 @@ def build_radius_graph(
             max_num_neighbors = num_atoms,
             flow = 'source_to_target'
         )
+        if exists(mask):
+            mask_flat = rearrange(mask, 'b n -> (b n)')
+            src, dst = edge_index
+            edge_index = edge_index[:, mask_flat[src] & mask_flat[dst]]
+        return edge_index
 
     dist = torch.cdist(coords, coords)
-    mask = (dist < cutoff) & off_diagonal_mask(num_atoms, device)
-    batch_idx, dst_local, src_local = mask.nonzero(as_tuple = True)
+    pair_mask = (dist < cutoff) & off_diagonal_mask(num_atoms, device)
+    if exists(mask):
+        pair_mask = pair_mask & einx.logical_and('b i, b j -> b i j', mask, mask)
+
+    batch_idx, dst_local, src_local = pair_mask.nonzero(as_tuple = True)
 
     offset = batch_idx * num_atoms
     return stack((src_local + offset, dst_local + offset), dim = 0)
@@ -333,6 +342,7 @@ def dispersion_energy(
     nuclear_dist,
     c6,
     *,
+    mask: Tensor | None = None,
     softening_radius = 6.0,
     softening_coeffs: tuple[float, ...] = DISPERSION_SOFTENING_COEFFS,
     harmonic_mean_factor = 2.0,
@@ -340,7 +350,9 @@ def dispersion_energy(
     pair_factor = 0.5
 ):
     num_atoms = size(nuclear_dist, 'b [i] j')
-    off_diag = off_diagonal_mask(num_atoms, nuclear_dist.device)
+    valid_pairs = off_diagonal_mask(num_atoms, nuclear_dist.device)
+    if exists(mask):
+        valid_pairs = einx.logical_and('i j, b i, b j -> b i j', valid_pairs, mask, mask)
 
     is_soft = nuclear_dist < softening_radius
     u_sq = where(is_soft, (nuclear_dist / softening_radius).square(), 1.)
@@ -348,8 +360,8 @@ def dispersion_energy(
 
     c6_pair = harmonic_mean_factor * einx.multiply('b i, b j -> b i j', c6, c6) / einx.add('b i, b j -> b i j', c6, c6)
 
-    safe_dist = einx.where('i j, b i j, -> b i j', off_diag, eff_dist, 1.)
-    inv_r_pow = einx.where('i j, b i j, -> b i j', off_diag, safe_dist.pow(dispersion_power).reciprocal(), 0.)
+    safe_dist = where(valid_pairs, eff_dist, 1.)
+    inv_r_pow = where(valid_pairs, safe_dist.pow(dispersion_power).reciprocal(), 0.)
 
     return -pair_factor * reduce(c6_pair * inv_r_pow, 'b i j -> b', 'sum')
 
@@ -398,7 +410,8 @@ def anderson_extrapolate(x, residual, dx_hist, df_hist, damping, reg):
 
     eye = torch.eye(len(df_hist), **device_dtype(gram))
     scale = gram.diagonal(dim1 = -2, dim2 = -1).mean(dim = -1).clamp(min = 1e-12)
-    reg_gram = gram + einx.multiply('b, m1 m2 -> b m1 m2', reg * scale, eye)
+    eff_reg = max(reg, 10.0 * torch.finfo(gram.dtype).eps)
+    reg_gram = gram + einx.multiply('b, m1 m2 -> b m1 m2', eff_reg * scale, eye)
 
     weights = torch.linalg.solve(reg_gram, rhs)
     return x + damping * residual - einsum(dx + damping * df, weights, 'b d m, b m -> b d')
@@ -780,7 +793,8 @@ class EGNNTrunk(Module):
         core_charges: Tensor,
         virtual_charges: Tensor,
         coords: Tensor,
-        species: Tensor | None = None
+        species: Tensor | None = None,
+        mask: Tensor | None = None
     ):
         if self.depth == 0:
             return scalar_feats, vector_feats, virtual_charges
@@ -799,6 +813,7 @@ class EGNNTrunk(Module):
         edge_index = build_radius_graph(
             coords,
             cutoff = max(self.cutoffs),
+            mask = mask,
             use_pyg = self.use_pyg
         )
 
@@ -959,6 +974,7 @@ class PENNe(Module):
         species: Tensor,
         coords: Tensor,
         resonant_charges: Tensor | None = None,
+        mask: Tensor | None = None,
         return_forces = False
     ):
         if return_forces and not coords.requires_grad:
@@ -994,7 +1010,8 @@ class PENNe(Module):
             init_core_charges,
             virtual_charges,
             coords,
-            species = species
+            species = species,
+            mask = mask
         )
 
         # readout (section S1.5)
@@ -1022,6 +1039,12 @@ class PENNe(Module):
         total_virtual_charge = reduce(virtual_charges, 'b n c -> b n', 'sum')
         virtual_site_charges = (total_virtual_charge - (core_charges - init_core_charges)) / self.num_virtual_sites
 
+        if exists(mask):
+            short_range_energy, mbd_energy, core_charges, virtual_site_charges = (
+                where(mask, t, 0.)
+                for t in (short_range_energy, mbd_energy, core_charges, virtual_site_charges)
+            )
+
         # explicit nonbonded physics energies (section S1.6)
 
         site_pos = einx.add('b n x, b n k x -> b n k x', coords, virtual_site_disp)
@@ -1035,7 +1058,7 @@ class PENNe(Module):
         _, all_dist = pairwise_disp_and_dist(all_pos)
 
         e_coul = self.coulomb_energy(all_dist, all_charges, all_widths, diff_atom_mask)
-        e_disp = self.dispersion_energy(nuclear_dist, c6)
+        e_disp = self.dispersion_energy(nuclear_dist, c6, mask = mask)
 
         e_pol = torch.zeros_like(e_coul)
 
