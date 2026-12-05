@@ -31,7 +31,7 @@ from ema_pytorch import EMA
 import einx
 from torch_einops_utils import tree_map_tensor_to_device
 
-from PENNe_pytorch import PENNe
+from PENNe_pytorch import PENNe, ExperimentalPENNe
 
 # constants
 
@@ -176,6 +176,7 @@ def train(
     cutoffs = (6.0, 6.0, 6.0, 4.0),
     scf_tol = 1e-4,
     polarizable = True,
+    experimental = True,
     val_every = 10,
     seed = 42,
     cpu = False,
@@ -205,7 +206,8 @@ def train(
 
     # model, optimizer, scheduler, ema
 
-    model = PENNe(
+    model_cls = ExperimentalPENNe if experimental else PENNe
+    model = model_cls(
         dim = dim,
         cutoffs = cutoffs,
         scf_tol = scf_tol,
@@ -229,7 +231,8 @@ def train(
     ema = EMA(accelerator.unwrap_model(model), beta = ema_decay, update_every = 1, update_after_step = 0)
 
     num_params = sum(p.numel() for p in model.parameters())
-    variant = 'PENNe' if polarizable else 'PENNe-nonpol'
+    base_name = 'ExperimentalPENNe' if experimental else 'PENNe'
+    variant = base_name if polarizable else f'{base_name}-nonpol'
     accelerator.print(f'training {variant} ({num_params:,} params) on 3BPA ({len(train_ds)} train / {len(val_ds)} val) on {device}')
 
     stage2_epoch = int(epochs * stage2_frac)

@@ -17,7 +17,7 @@ import einx
 from einops import rearrange, repeat
 from torch_einops_utils import tree_map_tensor_to_device
 
-from PENNe_pytorch import PENNe
+from PENNe_pytorch import PENNe, ExperimentalPENNe
 
 # constants
 
@@ -66,6 +66,7 @@ def train(
     grad_clip = 1.0,
     dim = 64,
     cutoffs = (6.0, 6.0, 6.0, 4.0),
+    experimental = True,
     log_every = 50,
     seed = 42,
     cpu = False
@@ -79,7 +80,8 @@ def train(
         accelerator.device
     )
 
-    model = PENNe(dim = dim, cutoffs = cutoffs)
+    model_cls = ExperimentalPENNe if experimental else PENNe
+    model = model_cls(dim = dim, cutoffs = cutoffs)
     optimizer = AdamW(model.parameters(), lr = lr, weight_decay = weight_decay)
     scheduler = CosineAnnealingLR(optimizer, T_max = steps, eta_min = min_lr)
 

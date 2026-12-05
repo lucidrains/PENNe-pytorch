@@ -51,3 +51,36 @@ energy, forces, intermediates = model(species, coords, return_forces = True, ret
     url     = {https://arxiv.org/abs/2612.04288}, 
 }
 ```
+
+```bibtex
+@inproceedings{gasteiger2020directional,
+    title     = {Directional Message Passing for Molecular Graphs},
+    author    = {Johannes Gasteiger and Janek Gro{\ss} and Stephan G{\"u}nnemann},
+    booktitle = {International Conference on Learning Representations (ICLR)},
+    year      = {2020},
+    url       = {https://arxiv.org/abs/2003.03123}
+}
+```
+
+```bibtex
+@inproceedings{satorras2021n,
+    title     = {E(n) Equivariant Graph Neural Networks},
+    author    = {Victor Garcia Satorras and Emiel Hoogeboom and Max Welling},
+    booktitle = {Proceedings of the 38th International Conference on Machine Learning (ICML)},
+    volume    = {139},
+    pages     = {9323--9332},
+    year      = {2021},
+    url       = {https://arxiv.org/abs/2102.09844}
+}
+```
+
+```bibtex
+@misc{shazeer2020glu,
+    title   = {GLU Variants Improve Transformer},
+    author  = {Noam Shazeer},
+    year    = {2020},
+    eprint  = {2002.05202},
+    archivePrefix = {arXiv},
+    url     = {https://arxiv.org/abs/2002.05202}
+}
+```

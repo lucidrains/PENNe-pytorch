@@ -2,7 +2,7 @@ from __future__ import annotations
 from collections import deque
 from functools import lru_cache, partial
 from math import log, pi, sqrt
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import torch
 from torch import arange, cat, stack, tensor, where, Tensor
@@ -56,6 +56,7 @@ READOUT_SCALARS = (
 COULOMB_DAMPING_COEFFS = (1.0, 11 / 16, 3 / 16, 1 / 48)
 DISPERSION_SOFTENING_COEFFS = (3 / 8, 6 / 8, -1 / 8)
 TANH_OVER_R_COEFFS = (1.0, -1 / 3, 2 / 15, -17 / 315)
+C2_CUTOFF_COEFFS = (10., -15., 6.)
 
 # C1/C2 u-series parameters (Predescu et al. 2020, Table 1, b ≈ 1.63)
 
@@ -191,8 +192,18 @@ def cap_vector_norm(vectors, max_norm, *, taylor_thresh_sq = 1e-4):
     scale = where(is_small, eval_poly(r_sq, TANH_OVER_R_COEFFS), r.tanh() / r)
     return max_norm * einx.multiply('..., ... x -> ... x', scale, vectors)
 
-def cutoff_envelope(distances, *, cutoff, exponent):
+def cutoff_envelope(distances: Tensor, cutoff: float, *, exponent: float = 6):
     return F.relu(1. - distances / cutoff).pow(exponent)
+
+def c2_cutoff_envelope(distances: Tensor, cutoff: float):
+    x = (distances / cutoff).clamp(max = 1.)
+    return F.relu(1. - x.pow(3) * eval_poly(x, C2_CUTOFF_COEFFS))
+
+def additive_interaction(geom_proj: Tensor, node_proj: Tensor) -> Tensor:
+    return F.gelu(geom_proj + node_proj)
+
+def bilinear_interaction(geom_proj: Tensor, node_proj: Tensor) -> Tensor:
+    return F.silu(geom_proj) * node_proj
 
 # radius graph
 
@@ -563,16 +574,18 @@ class FourierRadialBasis(Module):
         num_basis,
         *,
         cutoff,
-        envelope_exponent = 6
+        envelope_exponent = 6,
+        envelope_fn: Callable | None = None
     ):
         super().__init__()
-        self.envelope = partial(cutoff_envelope, cutoff = cutoff, exponent = envelope_exponent)
+        self.cutoff = cutoff
+        self.envelope = default(envelope_fn, partial(cutoff_envelope, exponent = envelope_exponent))
 
         freqs = torch.linspace(1., num_basis, num_basis) * (pi / cutoff)
         self.register_buffer('freqs', freqs, persistent = False)
 
     def forward(self, distances):
-        envelope = self.envelope(distances)
+        envelope = self.envelope(distances, self.cutoff)
         angles = einx.multiply('..., f -> ... f', distances, self.freqs)
         return einx.multiply('... f, ... -> ... f', angles.sin(), envelope)
 
@@ -633,25 +646,36 @@ class EGNNLayer(Module):
         radial_envelope_exponent = 6,
         edge_taper_exponent = 2,
         message_scale = 1e-2,
+        scalar_message_scale: float | None = None,
+        charge_flow_scale: float | None = None,
+        vector_message_scale: float | None = None,
         vector_coeff_bound = 0.5,
-        num_experts = 1
+        num_experts = 1,
+        cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
+        interaction_fn: Callable | None = None
     ):
         super().__init__()
         assert num_experts >= 1, 'num_experts must be at least 1'
         assert len(mlp_hidden_dims) >= 1, 'mlp_hidden_dims must be non-empty'
 
         self.cutoff = cutoff
-        self.message_scale = message_scale
+        self.scalar_message_scale = default(scalar_message_scale, message_scale)
+        self.charge_flow_scale = default(charge_flow_scale, message_scale)
+        self.vector_message_scale = default(vector_message_scale, message_scale)
         self.vector_coeff_bound = vector_coeff_bound
         self.num_experts = num_experts
+        self.interaction_fn = default(interaction_fn, additive_interaction)
+
+        radial_envelope_fn, edge_taper_fn = cast_tuple(cutoff_envelope_fn, 2)
 
         self.radial_basis = FourierRadialBasis(
             num_radial_basis,
             cutoff = cutoff,
-            envelope_exponent = radial_envelope_exponent
+            envelope_exponent = radial_envelope_exponent,
+            envelope_fn = radial_envelope_fn
         )
 
-        self.edge_taper = partial(cutoff_envelope, cutoff = cutoff, exponent = edge_taper_exponent)
+        self.edge_taper = default(edge_taper_fn, partial(cutoff_envelope, exponent = edge_taper_exponent))
 
         dim_interaction, *mlp_rest_dims = mlp_hidden_dims
         dim_node = dim + NUM_CORES + num_vector_channels
@@ -711,13 +735,14 @@ class EGNNLayer(Module):
         center_proj = self.to_center_node(node_feats)
         neighbor_proj = self.to_neighbor_node(node_feats)
 
-        interaction = F.gelu(
+        geom_proj = (
             self.to_nuclear_pair(nuclear_basis)
             + self.to_nuclear_virtual(nuclear_virtual_basis)
             + self.to_virtual_virtual(rel_virtual_virtual_dist)
-            + center_proj[dst]
-            + neighbor_proj[src]
         )
+        node_proj = center_proj[dst] + neighbor_proj[src]
+
+        interaction = self.interaction_fn(geom_proj, node_proj)
 
         if self.num_experts > 1 and exists(expert_ids):
             messages = self.message_mlp(interaction, expert_ids[dst])
@@ -726,10 +751,13 @@ class EGNNLayer(Module):
 
         # edge taper and rescale (eq. S3)
 
-        edge_taper = self.edge_taper(edge_dist)
-        messages = self.message_scale * einx.multiply('e, e d -> e d', edge_taper, messages)
+        edge_taper = self.edge_taper(edge_dist, self.cutoff)
+        messages = einx.multiply('e, e d -> e d', edge_taper, messages)
         delta_scalar, charge_flow, vector_coeffs = unpack(messages, node_packed_shape, 'e *')
-        vector_coeffs = self.vector_coeff_bound * vector_coeffs.tanh()
+
+        delta_scalar = self.scalar_message_scale * delta_scalar
+        charge_flow = self.charge_flow_scale * charge_flow
+        vector_coeffs = self.vector_coeff_bound * (self.vector_message_scale * vector_coeffs).tanh()
 
         # sparse node aggregation updates (eq. S5, S6, S7)
 
@@ -757,9 +785,14 @@ class EGNNTrunk(Module):
         radial_envelope_exponent = 6,
         edge_taper_exponent = 2,
         message_scale = 1e-2,
+        scalar_message_scale: float | None = None,
+        charge_flow_scale: float | None = None,
+        vector_message_scale: float | None = None,
         vector_coeff_bound = 0.5,
         moe_atomic_nums: int | tuple[int | tuple[int, ...], ...] | None = (HYDROGEN_ATOMIC_NUM,),
-        use_pyg: bool | None = None
+        use_pyg: bool | None = None,
+        cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
+        interaction_fn: Callable | None = None
     ):
         super().__init__()
         cutoffs = resolve_cutoffs(cutoffs, depth = depth)
@@ -790,8 +823,13 @@ class EGNNTrunk(Module):
                 radial_envelope_exponent = radial_envelope_exponent,
                 edge_taper_exponent = edge_taper_exponent,
                 message_scale = message_scale,
+                scalar_message_scale = scalar_message_scale,
+                charge_flow_scale = charge_flow_scale,
+                vector_message_scale = vector_message_scale,
                 vector_coeff_bound = vector_coeff_bound,
-                num_experts = self.num_experts
+                num_experts = self.num_experts,
+                cutoff_envelope_fn = cutoff_envelope_fn,
+                interaction_fn = interaction_fn
             )
             for cutoff in cutoffs
         ])
@@ -875,9 +913,14 @@ class PENNe(Module):
         radial_envelope_exponent = 6,
         edge_taper_exponent = 2,
         message_scale = 1e-2,
+        scalar_message_scale: float | None = None,
+        charge_flow_scale: float | None = None,
+        vector_message_scale: float | None = None,
         vector_coeff_bound = 0.5,
         moe_atomic_nums: int | tuple[int | tuple[int, ...], ...] | None = (HYDROGEN_ATOMIC_NUM,),
         use_pyg: bool | None = None,
+        cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
+        interaction_fn: Callable | None = None,
         trunk: Module | None = None,
         virtual_site_cap = 0.8,
         init_core_charge = 1.0,
@@ -937,9 +980,14 @@ class PENNe(Module):
                 radial_envelope_exponent = radial_envelope_exponent,
                 edge_taper_exponent = edge_taper_exponent,
                 message_scale = message_scale,
+                scalar_message_scale = scalar_message_scale,
+                charge_flow_scale = charge_flow_scale,
+                vector_message_scale = vector_message_scale,
                 vector_coeff_bound = vector_coeff_bound,
                 moe_atomic_nums = moe_atomic_nums,
-                use_pyg = use_pyg
+                use_pyg = use_pyg,
+                cutoff_envelope_fn = cutoff_envelope_fn,
+                interaction_fn = interaction_fn
             )
 
         self.trunk = trunk
@@ -1131,3 +1179,13 @@ class PENNe(Module):
             )
 
         return energy, forces, intermediates
+
+# experimental preset with C2 cutoff, bilinear interaction, and decoupled charge-flow scale
+
+ExperimentalPENNe = partial(
+    PENNe,
+    cutoff_envelope_fn = c2_cutoff_envelope,
+    interaction_fn = bilinear_interaction,
+    message_scale = 1e-1,
+    charge_flow_scale = 1e-2
+)

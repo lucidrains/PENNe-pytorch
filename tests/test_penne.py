@@ -5,7 +5,14 @@ from torch import allclose, tensor
 param = pytest.mark.parametrize
 
 from x_mlps_pytorch import MLP
-from PENNe_pytorch import PENNe, PENNeIntermediates, EnergyBreakdown, EGNNTrunk, MoEMLP
+from PENNe_pytorch import (
+    PENNe,
+    ExperimentalPENNe,
+    PENNeIntermediates,
+    EnergyBreakdown,
+    EGNNTrunk,
+    MoEMLP
+)
 from PENNe_pytorch.PENNe import exists, pyg_radius_graph
 
 torch.set_default_dtype(torch.float64)
@@ -26,9 +33,11 @@ def random_orthogonal(reflect = False, dim = 3):
     ((1, 6, 8), 4),
     ((1, (6, 7, 8), (15, 16)), 4)
 ))
-def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, moe_atomic_nums, expected_experts):
-    trunk = EGNNTrunk(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums) if external_trunk else None
-    model = PENNe(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums, trunk = trunk, polarizable = polarizable)
+@param('model_cls', (PENNe, ExperimentalPENNe), ids = ('standard', 'experimental'))
+def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, moe_atomic_nums, expected_experts, model_cls):
+    model_kwargs = dict(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums, **getattr(model_cls, 'keywords', {}))
+    trunk = EGNNTrunk(**model_kwargs) if external_trunk else None
+    model = model_cls(**model_kwargs, trunk = trunk, polarizable = polarizable)
 
     if external_trunk:
         assert model.trunk is trunk
