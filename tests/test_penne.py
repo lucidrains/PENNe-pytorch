@@ -27,6 +27,7 @@ def random_orthogonal(reflect = False, dim = 3):
 @param('external_trunk', (False, True))
 @param('polarizable', (True, False))
 @param('use_mask', (False, True))
+@param('use_segment_ids', (False, True))
 @param('moe_atomic_nums,expected_experts', (
     (None, 1),
     ((1,), 2),
@@ -34,8 +35,8 @@ def random_orthogonal(reflect = False, dim = 3):
     ((1, (6, 7, 8), (15, 16)), 4)
 ))
 @param('model_cls', (PENNe, ExperimentalPENNe), ids = ('standard', 'experimental'))
-def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, moe_atomic_nums, expected_experts, model_cls):
-    model_kwargs = dict(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums, **getattr(model_cls, 'keywords', {}))
+def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, use_segment_ids, moe_atomic_nums, expected_experts, model_cls):
+    model_kwargs = dict(cutoffs = cutoffs, moe_atomic_nums = moe_atomic_nums, use_segment_ids = use_segment_ids, **getattr(model_cls, 'keywords', {}))
     trunk = EGNNTrunk(**model_kwargs) if external_trunk else None
     model = model_cls(**model_kwargs, trunk = trunk, polarizable = polarizable)
 
@@ -47,6 +48,7 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, m
     assert model.num_experts == expected_experts
     expected_mlp_cls = MLP if expected_experts == 1 else MoEMLP
     assert all(isinstance(layer.message_mlp, expected_mlp_cls) for layer in model.trunk.layers)
+    assert all(exists(layer.same_segment_embed) == use_segment_ids for layer in model.trunk.layers)
 
     R = random_orthogonal(reflect = reflect)
     T = torch.randn(1, 1, 3)
@@ -62,8 +64,14 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, m
         mask[0, 7:] = False
         mask[1, 8:] = False
 
-    energy1, forces1, inter1 = model(species, coords @ R + T, resonant_charges = resonant_charges, mask = mask, return_all = True)
-    energy2, forces2, inter2 = model(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True, return_intermediates = True)
+    segment_ids = None
+    if use_segment_ids:
+        segment_ids = torch.randint(0, 3, (2, 10))
+        if use_mask:
+            segment_ids[~mask] = -1
+
+    energy1, forces1, inter1 = model(species, coords @ R + T, resonant_charges = resonant_charges, mask = mask, segment_ids = segment_ids, return_all = True)
+    energy2, forces2, inter2 = model(species, coords, resonant_charges = resonant_charges, mask = mask, segment_ids = segment_ids, return_forces = True, return_intermediates = True)
 
     assert isinstance(inter2, PENNeIntermediates) and isinstance(inter2.energies, EnergyBreakdown)
     assert allclose(energy1, energy2, atol = 1e-6), 'energy is invariant'
@@ -83,14 +91,16 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, m
 
     if use_mask:
         assert allclose(forces2[~mask], torch.zeros_like(forces2[~mask]), atol = 1e-12), 'masked forces should be zero'
-        e_unpad, f_unpad = model(species[:1, :7], coords[:1, :7], resonant_charges = resonant_charges[:1, :7], return_forces = True)
+        unpad_segment_ids = segment_ids[:1, :7] if exists(segment_ids) else None
+        e_unpad, f_unpad = model(species[:1, :7], coords[:1, :7], resonant_charges = resonant_charges[:1, :7], segment_ids = unpad_segment_ids, return_forces = True)
         assert allclose(energy2[:1], e_unpad, atol = 1e-6), 'masked energy matches unpadded'
         assert allclose(forces2[:1, :7], f_unpad, atol = 1e-6), 'masked forces match unpadded'
 
 @pytest.mark.skipif(not exists(pyg_radius_graph), reason = 'pyg-lib or torch-cluster not installed')
 @param('use_mask', (False, True))
+@param('use_segment_ids', (False, True))
 @param('moe_atomic_nums', (None, (1,), (1, 6, 8), (1, (6, 7, 8), (15, 16))))
-def test_pyg_and_normal_pathway_invariance(use_mask, moe_atomic_nums):
+def test_pyg_and_normal_pathway_invariance(use_mask, use_segment_ids, moe_atomic_nums):
     species = torch.randint(0, 100, (2, 12))
     species[:, :6] = tensor([1, 6, 7, 8, 15, 16])
     coords = torch.randn(2, 12, 3) * 3.
@@ -103,14 +113,20 @@ def test_pyg_and_normal_pathway_invariance(use_mask, moe_atomic_nums):
         mask[0, 8:] = False
         mask[1, 10:] = False
 
-    model_normal = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = False)
-    model_pyg = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = True)
+    segment_ids = None
+    if use_segment_ids:
+        segment_ids = torch.randint(0, 3, (2, 12))
+        segment_ids[0, 0] = 0
+        segment_ids[0, 1] = 1
+
+    model_normal = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = False, use_segment_ids = use_segment_ids)
+    model_pyg = PENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), moe_atomic_nums = moe_atomic_nums, use_pyg = True, use_segment_ids = use_segment_ids)
     model_pyg.load_state_dict(model_normal.state_dict())
 
-    e_normal, f_normal = model_normal(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True)
+    e_normal, f_normal = model_normal(species, coords, resonant_charges = resonant_charges, mask = mask, segment_ids = segment_ids, return_forces = True)
     (e_normal.sum() + f_normal.square().sum()).backward()
 
-    e_pyg, f_pyg = model_pyg(species, coords, resonant_charges = resonant_charges, mask = mask, return_forces = True)
+    e_pyg, f_pyg = model_pyg(species, coords, resonant_charges = resonant_charges, mask = mask, segment_ids = segment_ids, return_forces = True)
     (e_pyg.sum() + f_pyg.square().sum()).backward()
 
     assert allclose(e_normal, e_pyg, atol = 1e-10)

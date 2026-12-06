@@ -7,7 +7,7 @@ from typing import Callable, NamedTuple
 import torch
 from torch import arange, cat, stack, tensor, where, Tensor
 from torch.autograd import grad
-from torch.nn import Module, ModuleList, Linear, Embedding, Parameter, GELU
+from torch.nn import Module, ModuleList, Linear, Embedding, Parameter, GELU, init
 import torch.nn.functional as F
 
 import torch_geometric
@@ -652,7 +652,8 @@ class EGNNLayer(Module):
         vector_coeff_bound = 0.5,
         num_experts = 1,
         cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
-        interaction_fn: Callable | None = None
+        interaction_fn: Callable | None = None,
+        use_segment_ids = False
     ):
         super().__init__()
         assert num_experts >= 1, 'num_experts must be at least 1'
@@ -686,6 +687,11 @@ class EGNNLayer(Module):
         self.to_center_node = LinearNoBias(dim_node, dim_interaction)
         self.to_neighbor_node = Linear(dim_node, dim_interaction)
 
+        self.same_segment_embed = None
+        if use_segment_ids:
+            self.same_segment_embed = Embedding(2, dim_interaction)
+            init.normal_(self.same_segment_embed.weight, std = 0.02)
+
         self.message_mlp = (
             MLP(dim_interaction, *mlp_rest_dims, dim_node, activation = GELU())
             if num_experts == 1 else
@@ -701,8 +707,11 @@ class EGNNLayer(Module):
         edge_index: Tensor,
         edge_disp: Tensor,
         edge_dist: Tensor,
-        expert_ids: Tensor | None = None
+        expert_ids: Tensor | None = None,
+        segment_ids: Tensor | None = None
     ):
+        assert exists(segment_ids) == exists(self.same_segment_embed), 'segment_ids must be passed if and only if use_segment_ids is True'
+
         if edge_index.numel() == 0:
             return scalar_feats, vector_feats, virtual_charges
 
@@ -740,6 +749,12 @@ class EGNNLayer(Module):
             + self.to_nuclear_virtual(nuclear_virtual_basis)
             + self.to_virtual_virtual(rel_virtual_virtual_dist)
         )
+
+        if exists(self.same_segment_embed):
+            assert segment_ids.shape == (num_total_atoms,)
+            is_same_segment = (segment_ids[dst] == segment_ids[src]).long()
+            geom_proj = geom_proj + self.same_segment_embed(is_same_segment)
+
         node_proj = center_proj[dst] + neighbor_proj[src]
 
         interaction = self.interaction_fn(geom_proj, node_proj)
@@ -792,7 +807,8 @@ class EGNNTrunk(Module):
         moe_atomic_nums: int | tuple[int | tuple[int, ...], ...] | None = (HYDROGEN_ATOMIC_NUM,),
         use_pyg: bool | None = None,
         cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
-        interaction_fn: Callable | None = None
+        interaction_fn: Callable | None = None,
+        use_segment_ids = False
     ):
         super().__init__()
         cutoffs = resolve_cutoffs(cutoffs, depth = depth)
@@ -803,6 +819,7 @@ class EGNNTrunk(Module):
         self.moe_atomic_nums = moe_groups
         self.num_experts = len(moe_groups) + 1
         self.use_pyg = use_pyg
+        self.use_segment_ids = use_segment_ids
 
         pairs = sorted(
             (z, expert_id)
@@ -829,7 +846,8 @@ class EGNNTrunk(Module):
                 vector_coeff_bound = vector_coeff_bound,
                 num_experts = self.num_experts,
                 cutoff_envelope_fn = cutoff_envelope_fn,
-                interaction_fn = interaction_fn
+                interaction_fn = interaction_fn,
+                use_segment_ids = use_segment_ids
             )
             for cutoff in cutoffs
         ])
@@ -850,8 +868,11 @@ class EGNNTrunk(Module):
         virtual_charges: Tensor,
         coords: Tensor,
         species: Tensor | None = None,
-        mask: Tensor | None = None
+        mask: Tensor | None = None,
+        segment_ids: Tensor | None = None
     ):
+        assert exists(segment_ids) == self.use_segment_ids, 'segment_ids must be passed if and only if use_segment_ids is True'
+
         if self.depth == 0:
             return scalar_feats, vector_feats, virtual_charges
 
@@ -863,6 +884,7 @@ class EGNNTrunk(Module):
         )
 
         expert_ids = self.route_species(species)
+        segment_flat = rearrange(segment_ids, 'b n -> (b n)', b = batch, n = num_atoms) if exists(segment_ids) else None
 
         # build radius graph once at max cutoff and filter per unique layer cutoff
 
@@ -890,7 +912,8 @@ class EGNNTrunk(Module):
                 core_flat,
                 virtual_flat,
                 *graph_cache[cutoff],
-                expert_ids = expert_ids
+                expert_ids = expert_ids,
+                segment_ids = segment_flat
             )
 
         return tuple(
@@ -921,6 +944,7 @@ class PENNe(Module):
         use_pyg: bool | None = None,
         cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
         interaction_fn: Callable | None = None,
+        use_segment_ids = False,
         trunk: Module | None = None,
         virtual_site_cap = 0.8,
         init_core_charge = 1.0,
@@ -987,7 +1011,8 @@ class PENNe(Module):
                 moe_atomic_nums = moe_atomic_nums,
                 use_pyg = use_pyg,
                 cutoff_envelope_fn = cutoff_envelope_fn,
-                interaction_fn = interaction_fn
+                interaction_fn = interaction_fn,
+                use_segment_ids = use_segment_ids
             )
 
         self.trunk = trunk
@@ -1042,6 +1067,7 @@ class PENNe(Module):
         coords: Tensor,
         resonant_charges: Tensor | None = None,
         mask: Tensor | None = None,
+        segment_ids: Tensor | None = None,
         return_forces = False,
         return_intermediates = False
     ):
@@ -1079,7 +1105,8 @@ class PENNe(Module):
             virtual_charges,
             coords,
             species = species,
-            mask = mask
+            mask = mask,
+            segment_ids = segment_ids
         )
 
         # readout (section S1.5)
