@@ -639,12 +639,16 @@ class AttentionResidual(Module):
         self,
         dim,
         *,
+        num_vectors = 0,
         eps = 1e-6
     ):
         super().__init__()
+        assert num_vectors >= 0
         self.scale = dim ** -0.5
+        self.num_vectors = num_vectors
+        self.has_vectors = num_vectors > 0
 
-        self.pseudo_query = Parameter(torch.zeros(dim))
+        self.pseudo_query = Parameter(torch.zeros(1 + num_vectors, dim))
         self.k_norm = RMSNorm(dim, eps = eps)
 
         to_query = LinearNoBias(dim, dim)
@@ -655,16 +659,32 @@ class AttentionResidual(Module):
             to_query
         )
 
-    def forward(self, hiddens: list[Tensor]):
+    def forward(
+        self,
+        hiddens: list[Tensor],
+        vector_hiddens: list[Tensor] | None = None
+    ):
+        assert exists(vector_hiddens) == self.has_vectors
+
         stacked = stack(hiddens, dim = 0)
         keys = self.k_norm(stacked)
 
-        query = einx.add('d, n d -> n d', self.pseudo_query, self.to_query(stacked.sum(dim = 0)))
+        query = einx.add('q d, n d -> n q d', self.pseudo_query, self.to_query(stacked.sum(dim = 0)))
 
-        sim = einsum(query, keys, 'n d, l n d -> l n') * self.scale
+        sim = einsum(query, keys, 'n q d, l n d -> l n q') * self.scale
         attn = sim.softmax(dim = 0)
 
-        return einsum(attn, stacked, 'l n, l n d -> n d')
+        scalar_out = einsum(attn[..., 0], stacked, 'l n, l n d -> n d')
+
+        if not self.has_vectors:
+            return scalar_out
+
+        assert len(vector_hiddens) == len(hiddens)
+
+        stacked_vectors = stack(vector_hiddens, dim = 0)
+        vector_out = einsum(attn[..., 1:], stacked_vectors, 'l n c, l n c x -> n c x')
+
+        return scalar_out, vector_out
 
 class EGNNLayer(Module):
     def __init__(
@@ -849,11 +869,14 @@ class EGNNTrunk(Module):
         interaction_fn: Callable | None = None,
         use_segment_ids = False,
         prenorm = False,
-        use_attn_res = False
+        use_attn_res = False,
+        attn_res_vectors = False
     ):
         super().__init__()
         cutoffs = resolve_cutoffs(cutoffs, depth = depth)
         moe_groups = resolve_moe_atomic_nums(moe_atomic_nums)
+
+        use_attn_res = use_attn_res or attn_res_vectors
 
         self.depth = len(cutoffs)
         self.cutoffs = cutoffs
@@ -862,6 +885,7 @@ class EGNNTrunk(Module):
         self.use_pyg = use_pyg
         self.use_segment_ids = use_segment_ids
         self.use_attn_res = use_attn_res
+        self.attn_res_vectors = attn_res_vectors
 
         pairs = sorted(
             (z, expert_id)
@@ -896,7 +920,10 @@ class EGNNTrunk(Module):
         ])
 
         self.attn_res_layers = ModuleList([
-            AttentionResidual(dim = dim) if use_attn_res else None
+            AttentionResidual(
+                dim = dim,
+                num_vectors = num_vector_channels if attn_res_vectors else 0
+            ) if use_attn_res else None
             for _ in range(self.depth)
         ])
 
@@ -956,6 +983,7 @@ class EGNNTrunk(Module):
         graph_cache = {cutoff: edges_within(cutoff) for cutoff in set(self.cutoffs)}
 
         hiddens = [scalar_flat]
+        vector_hiddens = [vector_flat] if self.attn_res_vectors else None
 
         for layer, cutoff, attn_res in zip(self.layers, self.cutoffs, self.attn_res_layers):
             scalar_flat, vector_flat, virtual_flat = layer(
@@ -969,9 +997,17 @@ class EGNNTrunk(Module):
                 add_scalar_residual = not exists(attn_res)
             )
 
-            if exists(attn_res):
-                hiddens.append(scalar_flat)
+            if not exists(attn_res):
+                continue
+
+            hiddens.append(scalar_flat)
+
+            if not exists(vector_hiddens):
                 scalar_flat = attn_res(hiddens)
+                continue
+
+            vector_hiddens.append(vector_flat)
+            scalar_flat, vector_flat = attn_res(hiddens, vector_hiddens)
 
         if exists(self.final_scalar_norm):
             scalar_flat = self.final_scalar_norm(scalar_flat)
@@ -1007,6 +1043,7 @@ class PENNe(Module):
         use_segment_ids = False,
         prenorm = False,
         use_attn_res = False,
+        attn_res_vectors = False,
         trunk: Module | None = None,
         virtual_site_cap = 0.8,
         init_core_charge = 1.0,
@@ -1076,7 +1113,8 @@ class PENNe(Module):
                 interaction_fn = interaction_fn,
                 use_segment_ids = use_segment_ids,
                 prenorm = prenorm,
-                use_attn_res = use_attn_res
+                use_attn_res = use_attn_res,
+                attn_res_vectors = attn_res_vectors
             )
 
         self.trunk = trunk

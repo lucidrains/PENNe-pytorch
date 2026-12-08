@@ -139,3 +139,40 @@ def test_pyg_and_normal_pathway_invariance(use_mask, use_segment_ids, moe_atomic
     for (name, p1), (_, p2) in zip(model_normal.named_parameters(), model_pyg.named_parameters()):
         if exists(p1.grad) or exists(p2.grad):
             assert allclose(p1.grad, p2.grad, atol = 1e-9), f'grad mismatch on {name}'
+
+@param('reflect', (False, True))
+@param('use_mask', (False, True))
+def test_attn_res_vectors(reflect, use_mask):
+    model = ExperimentalPENNe(dim = 32, cutoffs = (6.0, 6.0, 4.0), num_vector_channels = 6, attn_res_vectors = True)
+
+    assert model.trunk.use_attn_res and model.trunk.attn_res_vectors
+    assert all(m.pseudo_query.shape == (7, 32) for m in model.trunk.attn_res_layers)
+
+    for m in model.trunk.attn_res_layers:
+        torch.nn.init.normal_(m.pseudo_query, std = 0.5)
+        torch.nn.init.normal_(m.to_query[1].weight, std = 0.1)
+
+    R, T = random_orthogonal(reflect = reflect), torch.randn(1, 1, 3)
+    species = torch.randint(0, 100, (2, 10))
+    coords = torch.randn(2, 10, 3) * 2.
+
+    mask = None
+    if use_mask:
+        mask = torch.ones(2, 10, dtype = torch.bool)
+        mask[0, 7:], mask[1, 8:] = False, False
+
+    energy1, forces1, inter1 = model(species, coords @ R + T, mask = mask, return_all = True)
+    energy2, forces2, inter2 = model(species, coords, mask = mask, return_all = True)
+
+    assert allclose(energy1, energy2, atol = 1e-6)
+    assert allclose(forces1, forces2 @ R, atol = 1e-6)
+    assert allclose(inter1.vector_feats, inter2.vector_feats @ R, atol = 1e-6)
+    assert allclose(inter1.virtual_site_coords, inter2.virtual_site_coords @ R + T, atol = 1e-6)
+
+    if use_mask:
+        e_unpad, f_unpad = model(species[:1, :7], coords[:1, :7], return_forces = True)
+        assert allclose(energy2[:1], e_unpad, atol = 1e-6)
+        assert allclose(forces2[:1, :7], f_unpad, atol = 1e-6)
+
+    (energy2.sum() + forces2.square().sum()).backward()
+    assert all(exists(m.pseudo_query.grad) and m.pseudo_query.grad.abs().max() > 0 for m in model.trunk.attn_res_layers)
