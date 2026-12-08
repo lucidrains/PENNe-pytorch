@@ -7,7 +7,7 @@ from typing import Callable, NamedTuple
 import torch
 from torch import arange, cat, stack, tensor, where, Tensor
 from torch.autograd import grad
-from torch.nn import Module, ModuleList, Linear, Embedding, Parameter, GELU, init
+from torch.nn import Module, ModuleList, Sequential, Linear, Embedding, Parameter, GELU, RMSNorm, init
 import torch.nn.functional as F
 
 import torch_geometric
@@ -634,6 +634,38 @@ class MoEMLP(Module):
         inv_order[order] = arange(order.numel(), device = order.device)
         return inverse_pack(out_sorted[inv_order])
 
+class AttentionResidual(Module):
+    def __init__(
+        self,
+        dim,
+        *,
+        eps = 1e-6
+    ):
+        super().__init__()
+        self.scale = dim ** -0.5
+
+        self.pseudo_query = Parameter(torch.zeros(dim))
+        self.k_norm = RMSNorm(dim, eps = eps)
+
+        to_query = LinearNoBias(dim, dim)
+        init.zeros_(to_query.weight)
+
+        self.to_query = Sequential(
+            RMSNorm(dim, eps = eps),
+            to_query
+        )
+
+    def forward(self, hiddens: list[Tensor]):
+        stacked = stack(hiddens, dim = 0)
+        keys = self.k_norm(stacked)
+
+        query = einx.add('d, n d -> n d', self.pseudo_query, self.to_query(stacked.sum(dim = 0)))
+
+        sim = einsum(query, keys, 'n d, l n d -> l n') * self.scale
+        attn = sim.softmax(dim = 0)
+
+        return einsum(attn, stacked, 'l n, l n d -> n d')
+
 class EGNNLayer(Module):
     def __init__(
         self,
@@ -653,7 +685,8 @@ class EGNNLayer(Module):
         num_experts = 1,
         cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
         interaction_fn: Callable | None = None,
-        use_segment_ids = False
+        use_segment_ids = False,
+        prenorm = False
     ):
         super().__init__()
         assert num_experts >= 1, 'num_experts must be at least 1'
@@ -680,6 +713,8 @@ class EGNNLayer(Module):
 
         dim_interaction, *mlp_rest_dims = mlp_hidden_dims
         dim_node = dim + NUM_CORES + num_vector_channels
+
+        self.scalar_norm = RMSNorm(dim, eps = 1e-6) if prenorm else None
 
         self.to_nuclear_pair = LinearNoBias(num_radial_basis, dim_interaction)
         self.to_nuclear_virtual = LinearNoBias(num_vector_channels * num_radial_basis, dim_interaction)
@@ -708,12 +743,14 @@ class EGNNLayer(Module):
         edge_disp: Tensor,
         edge_dist: Tensor,
         expert_ids: Tensor | None = None,
-        segment_ids: Tensor | None = None
+        segment_ids: Tensor | None = None,
+        add_scalar_residual = True
     ):
         assert exists(segment_ids) == exists(self.same_segment_embed), 'segment_ids must be passed if and only if use_segment_ids is True'
 
         if edge_index.numel() == 0:
-            return scalar_feats, vector_feats, virtual_charges
+            scalar_out = scalar_feats if add_scalar_residual else torch.zeros_like(scalar_feats)
+            return scalar_out, vector_feats, virtual_charges
 
         num_total_atoms = size(scalar_feats, '[n] d')
         num_vector_channels = size(vector_feats, 'n [c] x')
@@ -739,7 +776,8 @@ class EGNNLayer(Module):
 
         # interaction space and species-routed MoE message mlp (eq. S4)
 
-        node_feats, node_packed_shape = pack([scalar_feats, core_charges, virtual_charges], 'n *')
+        normed_scalar = self.scalar_norm(scalar_feats) if exists(self.scalar_norm) else scalar_feats
+        node_feats, node_packed_shape = pack([normed_scalar, core_charges, virtual_charges], 'n *')
 
         center_proj = self.to_center_node(node_feats)
         neighbor_proj = self.to_neighbor_node(node_feats)
@@ -776,7 +814,8 @@ class EGNNLayer(Module):
 
         # sparse node aggregation updates (eq. S5, S6, S7)
 
-        scalar_feats = scalar_feats.index_add(0, dst, delta_scalar)
+        scalar_base = scalar_feats if add_scalar_residual else torch.zeros_like(scalar_feats)
+        scalar_feats = scalar_base.index_add(0, dst, delta_scalar)
 
         net_charge_flow = scalar_feats.new_zeros(num_total_atoms)
         net_charge_flow = net_charge_flow.index_add(0, dst, charge_flow).index_add(0, src, -charge_flow)
@@ -808,7 +847,9 @@ class EGNNTrunk(Module):
         use_pyg: bool | None = None,
         cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
         interaction_fn: Callable | None = None,
-        use_segment_ids = False
+        use_segment_ids = False,
+        prenorm = False,
+        use_attn_res = False
     ):
         super().__init__()
         cutoffs = resolve_cutoffs(cutoffs, depth = depth)
@@ -820,6 +861,7 @@ class EGNNTrunk(Module):
         self.num_experts = len(moe_groups) + 1
         self.use_pyg = use_pyg
         self.use_segment_ids = use_segment_ids
+        self.use_attn_res = use_attn_res
 
         pairs = sorted(
             (z, expert_id)
@@ -847,10 +889,18 @@ class EGNNTrunk(Module):
                 num_experts = self.num_experts,
                 cutoff_envelope_fn = cutoff_envelope_fn,
                 interaction_fn = interaction_fn,
-                use_segment_ids = use_segment_ids
+                use_segment_ids = use_segment_ids,
+                prenorm = prenorm
             )
             for cutoff in cutoffs
         ])
+
+        self.attn_res_layers = ModuleList([
+            AttentionResidual(dim = dim) if use_attn_res else None
+            for _ in range(self.depth)
+        ])
+
+        self.final_scalar_norm = RMSNorm(dim, eps = 1e-6) if prenorm else None
 
     def route_species(self, species: Tensor | None):
         if self.num_experts == 1 or not exists(species):
@@ -905,7 +955,9 @@ class EGNNTrunk(Module):
 
         graph_cache = {cutoff: edges_within(cutoff) for cutoff in set(self.cutoffs)}
 
-        for layer, cutoff in zip(self.layers, self.cutoffs):
+        hiddens = [scalar_flat]
+
+        for layer, cutoff, attn_res in zip(self.layers, self.cutoffs, self.attn_res_layers):
             scalar_flat, vector_flat, virtual_flat = layer(
                 scalar_flat,
                 vector_flat,
@@ -913,8 +965,16 @@ class EGNNTrunk(Module):
                 virtual_flat,
                 *graph_cache[cutoff],
                 expert_ids = expert_ids,
-                segment_ids = segment_flat
+                segment_ids = segment_flat,
+                add_scalar_residual = not exists(attn_res)
             )
+
+            if exists(attn_res):
+                hiddens.append(scalar_flat)
+                scalar_flat = attn_res(hiddens)
+
+        if exists(self.final_scalar_norm):
+            scalar_flat = self.final_scalar_norm(scalar_flat)
 
         return tuple(
             rearrange(t, '(b n) ... -> b n ...', b = batch, n = num_atoms)
@@ -945,6 +1005,8 @@ class PENNe(Module):
         cutoff_envelope_fn: Callable | tuple[Callable | None, Callable | None] | None = None,
         interaction_fn: Callable | None = None,
         use_segment_ids = False,
+        prenorm = False,
+        use_attn_res = False,
         trunk: Module | None = None,
         virtual_site_cap = 0.8,
         init_core_charge = 1.0,
@@ -1012,7 +1074,9 @@ class PENNe(Module):
                 use_pyg = use_pyg,
                 cutoff_envelope_fn = cutoff_envelope_fn,
                 interaction_fn = interaction_fn,
-                use_segment_ids = use_segment_ids
+                use_segment_ids = use_segment_ids,
+                prenorm = prenorm,
+                use_attn_res = use_attn_res
             )
 
         self.trunk = trunk
@@ -1207,12 +1271,14 @@ class PENNe(Module):
 
         return energy, forces, intermediates
 
-# experimental preset with C2 cutoff, bilinear interaction, and decoupled charge-flow scale
+# experimental preset with C2 cutoff, bilinear interaction, decoupled charge-flow scale, scalar prenorm, and attention residuals
 
 ExperimentalPENNe = partial(
     PENNe,
     cutoff_envelope_fn = c2_cutoff_envelope,
     interaction_fn = bilinear_interaction,
     message_scale = 1e-1,
-    charge_flow_scale = 1e-2
+    charge_flow_scale = 1e-2,
+    prenorm = True,
+    use_attn_res = True
 )

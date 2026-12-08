@@ -6,6 +6,7 @@ from PENNe_pytorch.PENNe import (
     EGNNTrunk,
     EGNNLayer,
     MoEMLP,
+    AttentionResidual,
     build_radius_graph,
     cutoff_envelope,
     c2_cutoff_envelope,

@@ -11,7 +11,8 @@ from PENNe_pytorch import (
     PENNeIntermediates,
     EnergyBreakdown,
     EGNNTrunk,
-    MoEMLP
+    MoEMLP,
+    AttentionResidual
 )
 from PENNe_pytorch.PENNe import exists, pyg_radius_graph
 
@@ -49,6 +50,9 @@ def test_equivariance(reflect, cutoffs, external_trunk, polarizable, use_mask, u
     expected_mlp_cls = MLP if expected_experts == 1 else MoEMLP
     assert all(isinstance(layer.message_mlp, expected_mlp_cls) for layer in model.trunk.layers)
     assert all(exists(layer.same_segment_embed) == use_segment_ids for layer in model.trunk.layers)
+    expected_attn_res = model_kwargs.get('use_attn_res', False)
+    assert model.trunk.use_attn_res == expected_attn_res
+    assert all((isinstance(m, AttentionResidual) if expected_attn_res else not exists(m)) for m in model.trunk.attn_res_layers)
 
     R = random_orthogonal(reflect = reflect)
     T = torch.randn(1, 1, 3)
